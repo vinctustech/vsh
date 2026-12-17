@@ -1,4 +1,4 @@
-module src.syntax
+module io.github.vinctustech.vsh.syntax
 
 import sysl.buf.{Buf, buf}
 
@@ -9,8 +9,11 @@ private val reserved = ["if", "else", "while", "for", "return", "try"]
 struct Parser
     lexer: Lexer
     current: Token
+    // Where the token before `current` ended, counted in characters.
+    previous_end: usize
 
     advance(*self) -> Result[unit, SyntaxError]
+        self.previous_end = self.lexer.index
         self.current = self.lexer.next_token()?
         Ok(())
 
@@ -32,13 +35,25 @@ struct Parser
             self.skip_newlines()?
             if self.current.kind == End then break
 
-            chains.push(self.chain()?)
+            var chain = self.chain()?
+
+            if self.current.kind == Ampersand
+                if !chain.rest.is_empty() then
+                    return Err(error_at("'&' runs one pipeline in the background, " +
+                                        "not a chain of '&&' or '||'", self.current.at))
+                for stage in chain.first.stages
+                    if stage is Assign(kind, _, _, at) then
+                        val name = if kind == AssignKind.Let then "let" else "export"
+                        return Err(error_at(s"'${name}' cannot run in the background", at))
+                chain.background = true
+            chains.push(chain)
 
             self.current.kind match
                 Semicolon -> self.advance()?
+                Ampersand -> self.advance()?
                 Newline -> self.advance()?
                 End -> ()
-                else return Err(self.unexpected("';' or a newline"))
+                else return Err(self.unexpected("';', '&' or a newline"))
 
         Ok(Script(chains))
     end script
@@ -61,11 +76,12 @@ struct Parser
                 return Err(error_at(s"expected a command after ${operator}", self.current.at, true))
             rest.push(Link(connector, self.pipeline()?))
 
-        Ok(Chain(first, rest))
+        Ok(Chain(first, rest, false))
     end chain
 
     pipeline(*self) -> Result[Pipeline, SyntaxError]
         var stages: Buf[Command] = buf()
+        val start = self.current.offset
 
         stages.push(self.command()?)
         while self.current.kind == Pipe
@@ -81,7 +97,7 @@ struct Parser
                     val name = if kind == AssignKind.Let then "let" else "export"
                     return Err(error_at(s"'${name}' cannot be a stage of a pipeline", at))
 
-        Ok(Pipeline(stages))
+        Ok(Pipeline(stages, self.lexer.text(start, self.previous_end)))
     end pipeline
 
     command(*self) -> Result[Command, SyntaxError]
@@ -161,7 +177,7 @@ parse(text: string) -> Result[Script, SyntaxError]
         if character == '\u{0}' then return Err(error_at("the input holds a NUL character", Position(1, 1)))
 
     val first = scanner.next_token()?
-    var parser = Parser(scanner, first)
+    var parser = Parser(scanner, first, 0)
 
     parser.script()
 end parse

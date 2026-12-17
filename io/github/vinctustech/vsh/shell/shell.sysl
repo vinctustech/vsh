@@ -1,0 +1,170 @@
+module io.github.vinctustech.vsh.shell
+
+import sysl.buf.{Buf, buf}
+import sysl.env.vars as environment_vars
+import sysl.process.Var
+import sysl.signal.Watch
+import io.github.vinctustech.vsh.syntax.Position
+
+/** A variable. One table holds both kinds: an exported one is also in the environment of every
+ * program the shell starts.
+ */
+struct Variable
+    name: string
+    value: string
+    exported: bool
+
+/** Why a command could not run: the message, the status it leaves, and where in the source it was. */
+struct Failure
+    message: string
+    status: int
+    at: Position
+
+/** What happens after a command: go on, leave the shell with a status, or abandon the rest of the
+ * line because a foreground job stopped.
+ */
+enum Flow
+    Next
+    Exit(code: int)
+    Stopped
+
+/** A terminal's whole mode as the platform keeps it, opaque to the shell. */
+struct TerminalModes
+    bytes: [256]u8
+
+/** Where one process of a job is: running, stopped by a signal, exited, or ended by a signal. */
+enum MemberState
+    Running
+    Halted(signal: int)
+    Ended(code: int)
+    Killed(signal: int)
+
+    finished(self) -> bool = self match
+        Ended(_) -> true
+        Killed(_) -> true
+        else false
+
+    /** The `$status` it leaves: an exit code, or 128 plus the signal that ended or stopped it. */
+    status(self) -> int = self match
+        Running -> 0
+        Halted(signal) -> 128 + signal
+        Ended(code) -> code
+        Killed(signal) -> 128 + signal
+end MemberState
+
+struct Member
+    pid: int
+    state: MemberState
+
+/** What a job as a whole is doing, from its processes: done once every one has ended, stopped once
+ * none runs and one is stopped.
+ */
+enum JobState
+    Active
+    Suspended
+    Done
+
+/** A pipeline the shell started and has not finished with. */
+struct Job
+    // Shown as `[number]`; zero for a foreground job that has not stopped, which is never listed.
+    number: int
+    // The process group, or zero for a job started without job control, which shares the shell's.
+    pgid: int
+    members: Buf[Member]
+    text: string
+    // When the job last stopped or went to the background, which picks the current job (`+`).
+    touched: int
+    // Whether a stop has been reported since the job last ran.
+    shown_stopped: bool
+    // The terminal's mode when the job stopped, put back when it returns to the foreground.
+    modes: Option[TerminalModes]
+
+    state(self) -> JobState
+        var stopped = false
+
+        for member in self.members
+            member.state match
+                Running -> return JobState.Active
+                Halted(_) -> stopped = true
+                else ()
+        if stopped then JobState.Suspended else JobState.Done
+
+    /** How the job's last process is, which is what decides its `$status`. */
+    last(self) -> MemberState =
+        if self.members.is_empty() then Ended(0) else self.members[self.members.len() - 1].state
+
+    status(self) -> int = self.last().status()
+end Job
+
+/** The state a session or a script runs in. */
+struct Shell
+    variables: Buf[Variable]
+    // The status of the last command or pipeline, which `$status` reads.
+    status: int
+    // What a message names the source as: a file, `-c`, `stdin`, or empty at an interactive prompt.
+    source: string
+    // Whether jobs get process groups and the terminal: an interactive session at a terminal.
+    job_control: bool
+    jobs: Buf[Job]
+    // Counts stops and starts in the background, for `Job.touched`.
+    serial: int
+    // How many command lines have been read, and the one at which `exit` last warned.
+    lines: int
+    warned_at: int
+    // The terminal's mode at the prompt, put back before each one.
+    terminal: Option[TerminalModes]
+    // Ctrl-C and Ctrl-\ counted while the shell holds the terminal outside the line editor.
+    interrupts: Option[&Watch]
+    quits: Option[&Watch]
+
+    find(self, name: string) -> Option[usize]
+        for index in 0..<self.variables.len()
+            if self.variables[index].name == name then return Some(index)
+        None
+
+    /** What `name` holds, `$status` included, or `None` where it is not set. */
+    lookup(self, name: string) -> Option[string]
+        if name == "status" then return Some(self.status.to_string())
+
+        self.find(name) match
+            Some(index) -> Some(self.variables[index].value)
+            None -> None
+
+    /** Sets `name` to `value`. An exported variable stays exported, and `export` makes it so. */
+    assign(*self, name: string, value: string, export: bool)
+        self.find(name) match
+            Some(index) ->
+                val old = self.variables[index]
+
+                self.variables[index] = Variable(name, value, old.exported || export)
+            None -> self.variables.push(Variable(name, value, export))
+
+    /** Removes `name`, answering whether it was set. */
+    remove(*self, name: string) -> bool
+        self.find(name) match
+            Some(index) ->
+                self.variables.remove(index)
+                true
+            None -> false
+
+    /** The environment a started program is given: every exported variable. */
+    environment(self) -> Buf[Var]
+        var out: Buf[Var] = buf()
+
+        for variable in self.variables
+            if variable.exported then out.push(Var(variable.name, variable.value))
+        out
+
+    /** `message` as the shell reports it: prefixed with the place in the source, and in a script
+     * with the script's name. */
+    report(self, message: string, at: Position) -> string
+        if self.source == "" then s"vsh: ${at.line}:${at.column}: ${message}\n"
+        else s"vsh: ${self.source}:${at.line}:${at.column}: ${message}\n"
+end Shell
+
+/** A shell whose variables are the environment it was started with, each exported. */
+new_shell(source: string) -> Shell
+    var variables: Buf[Variable] = buf()
+
+    for (name, value) in environment_vars() do variables.push(Variable(name, value, true))
+    Shell(variables, 0, source, false, buf(), 0, 0, -2, None, None, None)

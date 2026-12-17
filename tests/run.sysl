@@ -14,6 +14,11 @@
 //
 // It prints each failure with the first line that differs, then one line of totals, and exits 1
 // where any test failed.
+//
+// With `-- --interactive` it also runs every `tests/interactive/<name>.exp`, an `expect` script
+// that drives vsh on a pseudo-terminal: job control, Ctrl-C and Ctrl-Z need a terminal, which a
+// transcript test has not got. Each runs in a fresh temporary directory that is its `$HOME`, with
+// `$VSH` naming the binary, and passes when it exits 0; it prints why where it does not.
 
 import sysl.buf.{Buf, buf}
 import sysl.env.get as env_get
@@ -21,8 +26,9 @@ import sysl.fs.{current_dir, entries, exists, make_temp_dir, read_bytes, read_te
 import sysl.process.{Status, Stdio, Var, capture}
 import sysl.text.from_utf8_lossy
 
-// The milliseconds a test may run.
+// The milliseconds a test may run, and an interactive test.
 val TIME_LIMIT = 10000
+val INTERACTIVE_TIME_LIMIT = 60000
 
 // The test names: every `tests/<name>.vsh`, sorted.
 tests() -> Buf[string]
@@ -56,14 +62,8 @@ run_test(vsh: string, name: string) -> Option[string]
 
     write_bytes(s"${dir}/${name}.vsh", read_bytes(s"tests/${name}.vsh").unwrap()).unwrap()
 
-    // The directory as the test sees it, every symbolic link resolved (`/var` is `/private/var`).
-    val here = current_dir().unwrap()
-
-    set_current_dir(dir).unwrap()
-
-    val real = current_dir().unwrap()
-
-    set_current_dir(here).unwrap()
+    // The directory as the test sees it.
+    val real = resolved(dir)
 
     var env: Buf[Var] = buf()
 
@@ -89,7 +89,47 @@ run_test(vsh: string, name: string) -> Option[string]
     None
 end run_test
 
-main()
+// The directory `make_temp_dir` made, every symbolic link resolved (`/var` is `/private/var`).
+resolved(dir: string) -> string
+    val here = current_dir().unwrap()
+
+    set_current_dir(dir).unwrap()
+
+    val real = current_dir().unwrap()
+
+    set_current_dir(here).unwrap()
+    real
+
+// The interactive test names: every `tests/interactive/<name>.exp`, sorted.
+interactive_tests() -> Buf[string]
+    var names: Buf[string] = buf()
+
+    for file in entries("tests/interactive").unwrap()
+        if file.ends_with(".exp") then names.push(file[0..<file.len - 4])
+    names.sort_stable()
+    names
+
+// Why the interactive test `name` failed, or None.
+run_interactive(vsh: string, root: string, name: string) -> Option[string]
+    val dir = resolved(make_temp_dir("vsh-interactive").unwrap())
+    var env: Buf[Var] = buf()
+
+    env.push(Var("HOME", dir))
+    env.push(Var("VSH", vsh))
+
+    val r = capture("/usr/bin/expect", [s"${root}/tests/interactive/${name}.exp"], dir = dir,
+                    env = env.view(), stderr = true, timeout = INTERACTIVE_TIME_LIMIT,
+                    stdin = Stdio.FromPath("/dev/null")).unwrap()
+
+    remove_dir_all(dir).unwrap()
+    if r.status.ok() then return None
+
+    val out = from_utf8_lossy(r.bytes) + from_utf8_lossy(r.err_bytes.unwrap_or([]))
+
+    Some(s"${r.status}\n${out.trim()}")
+end run_interactive
+
+main(arguments: []string)
     if !exists("sysl.hocon") || !exists("tests/run.sysl")
         println("run this from vsh's root: sysl run tests/run.sysl")
         exit(1)
@@ -121,5 +161,19 @@ main()
             None -> passed += 1
 
     println(s"vsh tests: ${passed + failed} tests, ${passed} passed, ${failed} failed")
+
+    if arguments.len > 1 && arguments[1] == "--interactive"
+        var interactive_passed = 0
+        var interactive_failed = 0
+
+        for name in interactive_tests()
+            run_interactive(vsh, root, name) match
+                Some(why) ->
+                    println(s"FAILED tests/interactive/${name}.exp: ${why}")
+                    interactive_failed += 1
+                None -> interactive_passed += 1
+        println(s"vsh interactive tests: ${interactive_passed + interactive_failed} tests, " +
+                s"${interactive_passed} passed, ${interactive_failed} failed")
+        failed += interactive_failed
     flush()
     exit(if failed > 0 then 1 else 0)

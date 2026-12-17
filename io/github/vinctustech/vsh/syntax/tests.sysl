@@ -1,4 +1,4 @@
-module src.syntax
+module io.github.vinctustech.vsh.syntax
 @tests
 
 import sysl.buf.{Buf, buf}
@@ -54,7 +54,7 @@ private rendered(text: string) -> string
                     val operator = if link.connector == Connector.And then " && " else " || "
 
                     out = out + operator + render_pipeline(link.pipeline)
-                chains.push(out)
+                chains.push(if chain.background then s"${out} &" else out)
             chains.join("; ")
         Err(e) -> s"error ${e.at.line}:${e.at.column}: ${e.message}${if e.incomplete then " (incomplete)" else ""}"
 
@@ -150,8 +150,34 @@ later_syntax_is_refused()
     assert_eq(rendered("echo (pwd)"), "error 1:6: '(' is reserved for command substitution, which vsh does not have yet; quote it to pass it as it is")
     assert_eq(rendered("echo $@xs"), "error 1:6: '$@' (spreading a list) is not supported yet")
     assert_eq(rendered("ls |> where"), "error 1:4: '|>' (a value pipe) is not supported yet")
-    assert_eq(rendered("sleep 1 &"), "error 1:9: '&' (running a job in the background) is not supported yet")
+    assert_eq(rendered("sleep 1 &> f"), "error 1:9: '&>' is not supported; write '> file 2>&1'")
     assert_eq(rendered("if true"), "error 1:1: 'if' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name")
+
+@test
+an_ampersand_runs_a_pipeline_in_the_background()
+    assert_eq(rendered("sleep 1 &"), "[sleep] [1] &")
+    assert_eq(rendered("a & b"), "[a] &; [b]")
+    assert_eq(rendered("a&b"), "[a] &; [b]")
+    assert_eq(rendered("a | b &\nc &"), "[a] | [b] &; [c] &")
+    assert_eq(rendered("& a"), "error 1:1: expected a command, found '&'")
+    assert_eq(rendered("a & & b"), "error 1:5: expected a command, found '&'")
+    assert_eq(rendered("a && b &"),
+              "error 1:8: '&' runs one pipeline in the background, not a chain of '&&' or '||'")
+    assert_eq(rendered("let x = 1 &"), "error 1:1: 'let' cannot run in the background")
+
+private texts(source: string) -> string
+    var out: Buf[string] = buf()
+
+    for chain in parse(source).unwrap().chains
+        out.push(chain.first.text)
+        for link in chain.rest do out.push(link.pipeline.text)
+    out.join(",")
+
+@test
+a_pipeline_keeps_the_text_it_was_written_as()
+    assert_eq(texts("  sleep  30 | cat  # c\nls -l &"), "sleep  30 | cat,ls -l")
+    assert_eq(texts("a 'b c' && d\\\n e || f"), "a 'b c',d\\\n e,f")
+    assert_eq(texts("a |\n  b;c"), "a |\n  b,c")
 
 @test
 quoted_specials_are_text()

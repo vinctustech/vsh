@@ -1,0 +1,59 @@
+# Ctrl-Z stops the foreground job and the prompt returns; `jobs`, `bg` and `fg` move it; Ctrl-C ends
+# the job in the foreground and not the shell.
+source [file join [file dirname [info script]] common.tcl]
+
+starts "sleep 37.17"
+type "sleep 37.17"
+after 300
+send "\x1a"
+output {\r\n\[1\]\+ Stopped  sleep 37\.17\r\n} "report of the stopped job"
+prompt
+type "jobs"
+output {^\[1\]\+ Stopped  sleep 37\.17\r\n} "the stopped job in 'jobs'"
+prompt 0
+type "bg"
+output {^\[1\]\+ Running  sleep 37\.17 &\r\n} "'bg' showing the job"
+prompt 0
+type "jobs"
+output {^\[1\]\+ Running  sleep 37\.17 &\r\n} "the running job in 'jobs'"
+prompt 0
+type "bg"
+output {bg: job 1 is already running\r\n} "refusal of 'bg' on a running job"
+prompt 1
+type "fg"
+output {^sleep 37\.17\r\n} "'fg' showing the job"
+after 300
+send "\x03"
+prompt 130
+type "jobs"
+prompt 0
+
+# A pipeline is one job: both stages stop, and both end at Ctrl-C.
+starts "sleep 37.27"
+type "sleep 37.27 | cat"
+after 300
+send "\x1a"
+output {\[1\]\+ Stopped  sleep 37\.27 \| cat\r\n} "report of the stopped pipeline"
+prompt
+type "fg %1"
+output {^sleep 37\.27 \| cat\r\n} "'fg %1' showing the pipeline"
+after 300
+send "\x03"
+prompt 130
+
+# A job that stops keeps its terminal mode, and the shell's own is back at the prompt.
+type "sh -c 'stty -echo -icanon; kill -STOP \$\$; stty -a'"
+output {\[1\]\+ Stopped  sh -c} "report of the job that changed the terminal"
+prompt
+type "stty -a"
+output {[^-]icanon} "the shell's mode after the stop"
+prompt 0
+type "fg"
+output {-icanon} "the job's own mode when it is resumed"
+prompt 0
+type "stty sane"
+prompt 0
+
+type "exit"
+ended
+none_left

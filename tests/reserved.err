@@ -6,7 +6,7 @@ vsh: -c:1:15: '(' is reserved for command substitution, which vsh does not have 
 vsh: -c:1:15: '{' is reserved for blocks, which vsh does not have yet; quote it to pass it as it is
 vsh: -c:1:15: '$@' (spreading a list) is not supported yet
 vsh: -c:1:17: '|>' (a value pipe) is not supported yet
-vsh: -c:1:9: '&' (running a job in the background) is not supported yet
+vsh: -c:1:9: '&>' is not supported; write '> file 2>&1'
 vsh: -c:1:1: 'if' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name
 vsh: -c:1:1: 'while' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name
 vsh: -c:1:1: 'for' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name

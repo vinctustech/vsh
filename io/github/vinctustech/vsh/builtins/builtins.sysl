@@ -1,0 +1,183 @@
+module io.github.vinctustech.vsh.builtins
+
+import sysl.buf.Buf
+import sysl.fs.{current_dir, set_current_dir}
+import sysl.process.set_foreground_group
+import sysl.signal.INT
+import sysl.text.parse_int
+import sysl.time.{millis, sleep}
+import io.github.vinctustech.vsh.jobs.{any_stopped, arrived, describe_job, find_job, poll,
+                                       restore_terminal, resume, run_foreground, touch}
+import io.github.vinctustech.vsh.shell.{Done, Exit, Failure, Flow, Next, Shell, Suspended}
+import io.github.vinctustech.vsh.syntax.Position
+
+// The commands the shell runs itself, because they change the shell: `cd`, `pwd`, `exit`, `unset`,
+// and the job commands `jobs`, `fg`, `bg` and `wait`. `let` and `export` are syntax rather than
+// commands, and the parser reads them.
+
+private val names = ["cd", "pwd", "exit", "unset", "jobs", "fg", "bg", "wait"]
+
+is_builtin(name: string) -> bool
+    for each in names
+        if each == name then return true
+    false
+
+/** Runs the builtin `args[0]` with the rest of `args`, writing what it prints to `out`. A builtin that
+ * goes wrong is a `Failure`; one that returns has succeeded, and leaves `$status` 0 unless it is
+ * `fg` or `wait`, which leave the job's.
+ */
+run_builtin(shell: *Shell, args: Buf[string], out: *Writer, at: Position) -> Result[Flow, Failure]
+    val name = args[0]
+
+    if name == "exit" then return exit_shell(shell, args, at)
+    shell.status = 0
+    if name == "cd" then return cd(shell, args, at)
+    if name == "pwd" then return pwd(args, out, at)
+    if name == "jobs" then return jobs(shell, args, out, at)
+    if name == "fg" then return foreground(shell, args, out, at)
+    if name == "bg" then return background(shell, args, out, at)
+    if name == "wait" then return wait(shell, args, at)
+    unset(shell, args, at)
+
+private cd(shell: *Shell, args: Buf[string], at: Position) -> Result[Flow, Failure]
+    if args.len() > 2 then return Err(Failure("cd takes at most one directory", 2, at))
+
+    val dir = if args.len() == 2 then args[1] else
+        shell.lookup("HOME") match
+            Some(home) -> home
+            None -> return Err(Failure("cd: HOME is not set", 1, at))
+
+    set_current_dir(dir) match
+        Ok(_) -> ()
+        Err(error) -> return Err(Failure(s"cd: ${dir}: ${error.message()}", 1, at))
+
+    current_dir() match
+        Ok(now) -> shell.assign("PWD", now, true)
+        Err(_) -> ()
+    Ok(Next)
+end cd
+
+private pwd(args: Buf[string], out: *Writer, at: Position) -> Result[Flow, Failure]
+    if args.len() > 1 then return Err(Failure("pwd takes no arguments", 2, at))
+
+    current_dir() match
+        Ok(dir) -> out.write(s"${dir}\n".bytes)
+        Err(error) -> return Err(Failure(s"pwd: ${error.message()}", 1, at))
+    Ok(Next)
+
+private exit_shell(shell: *Shell, args: Buf[string], at: Position) -> Result[Flow, Failure]
+    if args.len() > 2 then return Err(Failure("exit takes at most one status", 2, at))
+
+    // Stopped jobs are lost when the shell exits, so the first `exit` only warns; an `exit` on the
+    // very next line leaves.
+    if shell.job_control && shell.warned_at != shell.lines - 1 && any_stopped(shell)
+        shell.warned_at = shell.lines
+        return Err(Failure("exit: there are stopped jobs; 'exit' again leaves them", 1, at))
+    if args.len() == 1 then return Ok(Exit(shell.status))
+
+    parse_int(args[1]) match
+        Ok(code) ->
+            if code >= 0 && code <= 255 then return Ok(Exit(code))
+        Err(_) -> ()
+    Err(Failure(s"exit: '${args[1]}' is not a status from 0 to 255", 2, at))
+
+private unset(shell: *Shell, args: Buf[string], at: Position) -> Result[Flow, Failure]
+    if args.len() < 2 then return Err(Failure("unset takes the names of the variables to remove", 2, at))
+
+    for index in 1..<args.len()
+        val name = args[index]
+
+        if name == "status" then return Err(Failure("unset: 'status' is set by the shell", 2, at))
+        if !shell.remove(name) then return Err(Failure(s"unset: '${name}' is not set", 1, at))
+    Ok(Next)
+
+private jobs(shell: *Shell, args: Buf[string], out: *Writer, at: Position) -> Result[Flow, Failure]
+    if args.len() > 1 then return Err(Failure("jobs takes no arguments", 2, at))
+    poll(shell)
+
+    var index: usize = 0
+
+    while index < shell.jobs.len()
+        if shell.jobs[index].number > 0
+            out.write(describe_job(shell, index).bytes)
+            if shell.jobs[index].state() == Done
+                shell.jobs.remove(index)
+                continue
+            if shell.jobs[index].state() == Suspended then shell.jobs[index].shown_stopped = true
+        index += 1
+    Ok(Next)
+end jobs
+
+/** The failure of `fg` or `bg` without job control, where a job has no process group to resume. */
+private no_job_control(command: string, at: Position) -> Failure =
+    Failure(s"${command}: there is no job control in a script", 1, at)
+
+private foreground(shell: *Shell, args: Buf[string], out: *Writer,
+                   at: Position) -> Result[Flow, Failure]
+    val index = find_job(shell, "fg", args, at)?
+
+    if !shell.job_control then return Err(no_job_control("fg", at))
+
+    val job = shell.jobs[index]
+
+    if job.state() == Done then return Err(Failure(s"fg: job ${job.number} has ended", 1, at))
+    out.write(s"${job.text}\n".bytes)
+    flush()
+    job.modes match
+        Some(modes) -> restore_terminal(modes)
+        None -> ()
+    _ = set_foreground_group(job.pgid)
+    resume(shell, index)
+    Ok(run_foreground(shell, index))
+end foreground
+
+private background(shell: *Shell, args: Buf[string], out: *Writer,
+                   at: Position) -> Result[Flow, Failure]
+    val index = find_job(shell, "bg", args, at)?
+
+    if !shell.job_control then return Err(no_job_control("bg", at))
+    if shell.jobs[index].state() != Suspended then
+        return Err(Failure(s"bg: job ${shell.jobs[index].number} is already running", 1, at))
+
+    resume(shell, index)
+    touch(shell, index)
+    out.write(describe_job(shell, index).bytes)
+    Ok(Next)
+end background
+
+/** Waits for one background job, or with no argument for every one. Ctrl-C stops the waiting, not
+ * the jobs. `$status` is the job's, or 0 for all of them; a job that stops ends the wait too.
+ */
+private wait(shell: *Shell, args: Buf[string], at: Position) -> Result[Flow, Failure]
+    val one = if args.len() > 1 then Some(find_job(shell, "wait", args, at)?) else None
+    val number = one match
+        Some(index) -> shell.jobs[index].number
+        None -> 0
+
+    // The interrupts counted before the wait began are not this wait's.
+    _ = arrived(shell.interrupts)
+
+    loop
+        poll(shell)
+
+        var waiting = false
+        var index: usize = 0
+
+        while index < shell.jobs.len()
+            val job = shell.jobs[index]
+
+            if job.number > 0 && (number == 0 || job.number == number)
+                if job.state() == Done
+                    if number != 0 then shell.status = job.status()
+                    shell.jobs.remove(index)
+                    continue
+                if job.state() != Suspended then waiting = true
+                elif number != 0 then shell.status = job.status()
+            index += 1
+
+        if !waiting then return Ok(Next)
+        if arrived(shell.interrupts)
+            shell.status = 128 + INT
+            return Ok(Next)
+        sleep(millis(10))
+end wait

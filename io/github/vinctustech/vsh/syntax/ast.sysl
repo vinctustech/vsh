@@ -1,4 +1,4 @@
-module src.syntax
+module io.github.vinctustech.vsh.syntax
 
 import sysl.buf.{Buf, buf}
 
@@ -59,6 +59,8 @@ end Command
 
 struct Pipeline
     stages: Buf[Command]
+    // The pipeline as it was written, which is how a job is shown.
+    text: string
 
 enum Connector
     And
@@ -68,10 +70,13 @@ struct Link
     connector: Connector
     pipeline: Pipeline
 
-/** Pipelines joined by `&&` and `||`, which have equal precedence and group from the left. */
+/** Pipelines joined by `&&` and `||`, which have equal precedence and group from the left. A chain
+ * ended by `&` is one pipeline, run in the background.
+ */
 struct Chain
     first: Pipeline
     rest: Buf[Link]
+    background: bool
 
 struct Script
     chains: Buf[Chain]

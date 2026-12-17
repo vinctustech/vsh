@@ -1,0 +1,53 @@
+# `&` runs a job in the background and shows its number and process group; before a later prompt
+# the shell reports that it is done, or that it stopped.
+source [file join [file dirname [info script]] common.tcl]
+
+starts "sleep 1.13"
+type "sleep 1.13 &"
+output {^\[1\] [0-9]+\r\n} "the job's number and group"
+prompt 0
+type "jobs"
+output {^\[1\]\+ Running  sleep 1\.13 &\r\n} "the job in 'jobs'"
+prompt 0
+after 1500
+type ""
+output {^\[1\]\+ Done  sleep 1\.13\r\n} "report of the finished job"
+prompt 0
+
+type "sh -c 'exit 3' &"
+output {^\[1\] [0-9]+\r\n} "the job's number"
+prompt 0
+after 300
+type ""
+output {^\[1\]\+ Done \(status 3\)  sh -c 'exit 3'\r\n} "report of the failed job"
+prompt 0
+
+# `&` also separates two commands, and `wait` waits for the background one.
+starts "sleep 1.14"
+type "sleep 1.14 & printf 'next\\n'"
+output {^\[1\] [0-9]+\r\nnext\r\n} "the job's number, then the second command"
+prompt 0
+type "wait"
+prompt 0
+type "jobs"
+prompt 0
+
+# A background job that reads the terminal is stopped, and `fg` gives it the terminal.
+# (macOS `cat` gives up on a read a stop interrupted, so the reader is `sh`'s `read`.)
+type "sh -c 'read line; echo \"got \$line\"' &"
+output {^\[1\] [0-9]+\r\n} "the job's number"
+prompt 0
+after 300
+type ""
+output {^\[1\]\+ Stopped  sh -c 'read line; echo "got \$line"'\r\n} \
+    "report of the job stopped for reading"
+prompt 0
+type "fg"
+output {^sh -c} "'fg' showing the job"
+type "hello"
+output {^got hello\r\n} "the job's answer to the line"
+prompt 0
+
+type "exit"
+ended
+none_left

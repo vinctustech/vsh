@@ -1,16 +1,21 @@
-module src.exec
+module io.github.vinctustech.vsh.exec
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{File, IoError, append, create, executable, is_file, metadata, open, open_options, open_with}
-import sysl.process.{Spawned, Status, Stdio, pipe, spawn}
+import sysl.process.{Group, Spawned, Stdio, pipe, process_group, set_foreground_group, spawn}
+import sysl.signal.{INT, QUIT, send}
 import sysl.text.split
-import src.builtins.{is_builtin, run_builtin}
-import src.expand.{expand, expand_all}
-import src.shell.{Exit, Failure, Flow, Next, Shell}
-import src.syntax.{And, Assign, AssignKind, Chain, Or, Pipeline, Position, Redirect, RedirectKind, Script, Simple, Word}
+import io.github.vinctustech.vsh.builtins.{is_builtin, run_builtin}
+import io.github.vinctustech.vsh.expand.{expand, expand_all}
+import io.github.vinctustech.vsh.jobs.{arrived, run_foreground, touch}
+import io.github.vinctustech.vsh.shell.{Exit, Failure, Flow, Job, Member, Next, Running, Shell}
+import io.github.vinctustech.vsh.syntax.{And, Assign, AssignKind, Chain, Or, Pipeline, Position,
+                                         Redirect, RedirectKind, Script, Simple, Word}
 
 // Running a parsed script. Every program is started with `sysl.process.spawn`: a pipeline spawns each
-// stage with its streams on pipes and files, then waits for every stage.
+// stage with its streams on pipes and files, and becomes a job that the shell waits for or, after
+// `&`, leaves running. Under job control the job is a process group of its own, and a foreground
+// job is given the terminal before its first program runs.
 
 /** Where one of a command's three streams goes: where the shell's own does, or a file or pipe. */
 enum Target
@@ -99,14 +104,6 @@ private output_stdio(target: Target) -> Stdio = target match
     Inherit -> Stdio.Inherit
     Into(file) -> Stdio.ToFile(file)
 
-/** The status `$status` gives for how a program ended: its exit status, or 128 plus the signal that
- * ended it.
- */
-status_of(status: Status) -> int = status match
-    Status.Exited(code) -> code
-    Status.Signalled(signal) -> 128 + signal
-    Status.TimedOut -> 128 + 9
-
 /** Whether `path`, which names a file directly, can be run; the failure says why not. */
 private runnable(path: string, at: Position) -> Result[string, Failure]
     metadata(path) match
@@ -158,7 +155,8 @@ private assign(shell: *Shell, kind: AssignKind, name: string, value: Word, at: P
     Ok(Next)
 
 /** A builtin, with its redirects applied: what it prints goes where its standard output does. */
-private builtin(shell: *Shell, args: Buf[string], redirects: Buf[Redirect], at: Position) -> Result[Flow, Failure]
+private builtin(shell: *Shell, args: Buf[string], redirects: Buf[Redirect],
+                at: Position) -> Result[Flow, Failure]
     var streams = Streams(Inherit, Inherit, Inherit, buf())
 
     apply_redirects(shell, redirects, &streams) match
@@ -175,11 +173,9 @@ private builtin(shell: *Shell, args: Buf[string], redirects: Buf[Redirect], at: 
         Inherit -> run_builtin(shell, args, stdout(), at)
 
     streams.close_opened()
-
-    val flow = result?
-
-    shell.status = 0
-    Ok(flow)
+    // What it printed goes out before anything a program started earlier or later writes.
+    flush()
+    result
 end builtin
 
 private spawn_failure(program: string, error: IoError, at: Position) -> Failure = error match
@@ -187,15 +183,18 @@ private spawn_failure(program: string, error: IoError, at: Position) -> Failure 
     IoError.PermissionDenied -> Failure(s"${program}: permission denied", 126, at)
     else Failure(s"${program}: ${error.message()}", 126, at)
 
-/** Stops and reaps every started stage of a pipeline that could not be started in full. */
-private abandon(children: Buf[&Spawned])
+/** Stops and reaps every started stage of a pipeline that could not be started in full, and takes
+ * back the terminal its first stage may have been given.
+ */
+private abandon(shell: *Shell, children: Buf[&Spawned])
     for child in children
         var running = child
 
         _ = running.kill()
         _ = running.wait()
+    if shell.job_control && !children.is_empty() then _ = set_foreground_group(process_group())
 
-run_pipeline(shell: *Shell, pipeline: Pipeline) -> Result[Flow, Failure]
+run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow, Failure]
     val stages = pipeline.stages
 
     // Every stage's words are expanded and its program found before the first stage starts.
@@ -208,6 +207,8 @@ run_pipeline(shell: *Shell, pipeline: Pipeline) -> Result[Flow, Failure]
                 val args = expand_all(shell, words)?
 
                 if is_builtin(args[0])
+                    if background then return Err(Failure(
+                        s"${args[0]}: a builtin cannot run in the background", 2, at))
                     if stages.len() == 1 then return builtin(shell, args, redirects, at)
                     return Err(Failure(s"${args[0]}: a builtin cannot be a stage of a pipeline", 2, at))
                 prepared.push(Prepared(resolve(shell, args[0], at)?, args, redirects, at))
@@ -228,7 +229,7 @@ run_pipeline(shell: *Shell, pipeline: Pipeline) -> Result[Flow, Failure]
                     next = Into(read_end)
                 Err(error) ->
                     close_target(previous)
-                    abandon(children)
+                    abandon(shell, children)
                     return Err(Failure(s"cannot make a pipe: ${error.message()}", 1, stage.at))
 
         // The pipe's ends are held apart from the streams, since a redirect may replace a stream.
@@ -242,14 +243,19 @@ run_pipeline(shell: *Shell, pipeline: Pipeline) -> Result[Flow, Failure]
                 close_target(pipe_in)
                 close_target(pipe_out)
                 close_target(next)
-                abandon(children)
+                abandon(shell, children)
                 return Err(error)
 
         flush()
 
-        val started = spawn(stage.program, stage.args.view()[1..], env = env.view(), inherit_env = false,
-                            stdin = input_stdio(streams.input), stdout = output_stdio(streams.output),
-                            stderr = output_stdio(streams.error))
+        val group = if !shell.job_control then Group.Inherit
+            elif children.is_empty() then Group.New
+            else Group.Join(children[0].group())
+        val started = spawn(stage.program, stage.args.view()[1..], env = env.view(),
+                            inherit_env = false, stdin = input_stdio(streams.input),
+                            stdout = output_stdio(streams.output),
+                            stderr = output_stdio(streams.error), group = group,
+                            foreground = shell.job_control && !background && children.is_empty())
 
         streams.close_opened()
         close_target(pipe_in)
@@ -259,28 +265,43 @@ run_pipeline(shell: *Shell, pipeline: Pipeline) -> Result[Flow, Failure]
             Ok(child) -> children.push(child)
             Err(error) ->
                 close_target(next)
-                abandon(children)
+                abandon(shell, children)
                 return Err(spawn_failure(stage.program, error, stage.at))
 
         previous = next
 
-    var last = 0
+    // From here the shell waits for the job by its process ids, so no handle stops a stage when
+    // it is dropped.
+    val pgid = if shell.job_control then children[0].group() else 0
+    var members: Buf[Member] = buf()
 
     for child in children
-        var running = child
+        var started = child
 
-        last = running.wait() match
-            Ok(status) -> status_of(status)
-            Err(_) -> 1
+        members.push(Member(started.detach(), Running))
+    shell.jobs.push(Job(0, pgid, members, pipeline.text, 0, false, None))
 
-    shell.status = last
-    Ok(Next)
+    val index = shell.jobs.len() - 1
+
+    // A key typed after the line was entered and before the job had the terminal reached the shell,
+    // and is the job's.
+    if shell.job_control
+        if arrived(shell.interrupts) then _ = send(i64(-pgid), INT)
+        if arrived(shell.quits) then _ = send(i64(-pgid), QUIT)
+
+    if background
+        touch(shell, index)
+        if shell.job_control then eprints(s"[${shell.jobs[index].number}] ${pgid}\n")
+        shell.status = 0
+        return Ok(Next)
+
+    Ok(run_foreground(shell, index))
 end run_pipeline
 
 run_chain(shell: *Shell, chain: Chain) -> Result[Flow, Failure]
-    val first = run_pipeline(shell, chain.first)?
+    val first = run_pipeline(shell, chain.first, chain.background)?
 
-    if first is Exit(_) then return Ok(first)
+    if !(first is Next) then return Ok(first)
 
     for link in chain.rest
         val runs = link.connector match
@@ -288,16 +309,16 @@ run_chain(shell: *Shell, chain: Chain) -> Result[Flow, Failure]
             Or -> shell.status != 0
 
         if runs
-            val flow = run_pipeline(shell, link.pipeline)?
+            val flow = run_pipeline(shell, link.pipeline, false)?
 
-            if flow is Exit(_) then return Ok(flow)
+            if !(flow is Next) then return Ok(flow)
     Ok(Next)
 end run_chain
 
-/** Runs every chain of `script` in order, until one exits the shell or fails to run. */
+/** Runs every chain of `script` in order, until one exits the shell, stops or fails to run. */
 run_script(shell: *Shell, script: Script) -> Result[Flow, Failure]
     for chain in script.chains
         val flow = run_chain(shell, chain)?
 
-        if flow is Exit(_) then return Ok(flow)
+        if !(flow is Next) then return Ok(flow)
     Ok(Next)

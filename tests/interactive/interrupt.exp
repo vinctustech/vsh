@@ -1,0 +1,30 @@
+# Ctrl-C at the prompt abandons the line, and the shell survives it. Ctrl-C typed just after a
+# command is entered reaches the command, even before it has the terminal.
+source [file join [file dirname [info script]] common.tcl]
+
+type "sh -c 'exit 4'"
+prompt 4
+send "printf 'not run\\n'"
+send "\x03"
+prompt 4
+type "printf 'ran\\n'"
+output {^ran\r\n} "output of the next line"
+prompt 0
+
+starts "sleep 37.37"
+for {set round 0} {$round < 5} {incr round} {
+    send "sleep 37.37\r"
+    after 10
+    send "\x03"
+    prompt 130
+}
+
+# Ctrl-\ is the same.
+send "sleep 37.37\r"
+after 300
+send "\x1c"
+prompt 131
+
+type "exit"
+ended
+none_left

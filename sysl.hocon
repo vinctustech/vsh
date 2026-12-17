@@ -1,14 +1,11 @@
-// vsh, an interactive shell. The executable is `src/main.sysl`; the shell's modules are the
-// directories under `src/`. `tests/` holds the transcript tests and their runner, which is a program
-// of its own (`sysl run tests/run.sysl`), so it is no part of the package.
+// vsh, an interactive shell. The executable is `bin/vsh.sysl`; the shell's modules are the
+// directories under `io/github/vinctustech/vsh/`. `tests/` holds the transcript tests and their
+// runner, which is a program of its own (`sysl run tests/run.sysl`), so it is no part of the
+// package.
 
 package {
   name    = "vsh"
   version = "0.1.0"
-}
-
-binaries {
-  vsh = "src/main.sysl"
 }
 
 exclude = ["tests"]

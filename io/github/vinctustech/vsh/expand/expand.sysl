@@ -1,9 +1,9 @@
-module src.expand
+module io.github.vinctustech.vsh.expand
 
 import sysl.buf.{Buf, buf}
 import sysl.text.str_builder
-import src.shell.{Failure, Shell}
-import src.syntax.{Literal, Variable, Word}
+import io.github.vinctustech.vsh.shell.{Failure, Shell}
+import io.github.vinctustech.vsh.syntax.{Literal, Variable, Word}
 
 /** The one argument `word` becomes: its literal text with each variable's value written in. There is
  * no splitting and no pattern matching, so a word is never more or fewer than one argument.

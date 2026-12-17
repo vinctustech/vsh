@@ -1,4 +1,4 @@
-module src.syntax
+module io.github.vinctustech.vsh.syntax
 
 import sysl.buf.{Buf, buf}
 import sysl.text.{StrBuilder, str_builder}
@@ -9,6 +9,7 @@ enum TokenKind
     AndAnd                // &&
     OrOr                  // ||
     Semicolon             // ;
+    Ampersand             // &
     Newline
     Less                  // <
     Greater               // >
@@ -25,6 +26,7 @@ describe(kind: TokenKind) -> string = kind match
     AndAnd -> "'&&'"
     OrOr -> "'||'"
     Semicolon -> "';'"
+    Ampersand -> "'&'"
     Newline -> "a newline"
     Less -> "'<'"
     Greater -> "'>'"
@@ -39,6 +41,8 @@ struct Token
     // The word for a `WordToken`; an empty one for every other kind.
     word: Word
     at: Position
+    // Where the token starts, counted in characters, for the text of a job.
+    offset: usize
 
 private[syntax] error_at(message: string, at: Position, incomplete: bool = false) -> SyntaxError =
     SyntaxError(message, at, incomplete)
@@ -130,15 +134,24 @@ struct Lexer
     end skip_space
 
     operator(*self, kind: TokenKind, length: usize, at: Position) -> Token
+        val offset = self.index
+
         for _ in 0..<length do self.advance()
-        Token(kind, Word(buf(), false, at), at)
+        Token(kind, Word(buf(), false, at), at, offset)
+
+    /** The source from character `start` up to `end`, as it was written. */
+    text(self, start: usize, end: usize) -> string
+        var out = str_builder()
+
+        for index in start..<end do out.push_char(self.chars[index])
+        out.finish()
 
     next_token(*self) -> Result[Token, SyntaxError]
         self.skip_space()
 
         val at = self.position()
 
-        if self.at_end() then return Ok(Token(End, Word(buf(), false, at), at))
+        if self.at_end() then return Ok(Token(End, Word(buf(), false, at), at, self.index))
 
         val character = self.peek()
         val next = self.peek(1)
@@ -147,7 +160,9 @@ struct Lexer
         if character == ';' then return Ok(self.operator(Semicolon, 1, at))
         if character == '&'
             if next == '&' then return Ok(self.operator(AndAnd, 2, at))
-            return Err(error_at("'&' (running a job in the background) is not supported yet", at))
+            if next == '>' then
+                return Err(error_at("'&>' is not supported; write '> file 2>&1'", at))
+            return Ok(self.operator(Ampersand, 1, at))
         if character == '|'
             if next == '|' then return Ok(self.operator(OrOr, 2, at))
             if next == '>' then return Err(error_at("'|>' (a value pipe) is not supported yet", at))
@@ -169,9 +184,10 @@ struct Lexer
                 return Err(error_at("the one stream duplication is '2>&1'", at))
             return Ok(self.operator(ErrorGreater, 2, at))
 
+        val offset = self.index
         val word = self.word(at)?
 
-        Ok(Token(WordToken, word, at))
+        Ok(Token(WordToken, word, at, offset))
     end next_token
 
     /** A word, from its first character to the blank or operator that ends it. */

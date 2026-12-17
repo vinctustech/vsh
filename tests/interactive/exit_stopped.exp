@@ -1,0 +1,33 @@
+# `exit` with a stopped job warns once; an `exit` on the next line leaves, and the stopped job is
+# sent SIGHUP so that it does not stay stopped forever. Ctrl-D leaves at once.
+source [file join [file dirname [info script]] common.tcl]
+
+starts "sleep 37.47"
+type "sleep 37.47"
+after 300
+send "\x1a"
+output {\[1\]\+ Stopped  sleep 37\.47\r\n} "report of the stopped job"
+prompt
+type "exit"
+output {exit: there are stopped jobs; 'exit' again leaves them\r\n} "the warning"
+prompt 1
+type "jobs"
+prompt 0
+type "exit"
+output {exit: there are stopped jobs} "the warning again, after another command"
+prompt 1
+type "exit"
+ended
+none_left
+
+starts "sleep 37.57"
+spawn -noecho $env(VSH)
+prompt
+type "sleep 37.57"
+after 300
+send "\x1a"
+output {\[1\]\+ Stopped  sleep 37\.57\r\n} "report of the stopped job"
+prompt
+send "\x04"
+ended
+none_left

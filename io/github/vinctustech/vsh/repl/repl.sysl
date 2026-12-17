@@ -1,0 +1,208 @@
+module io.github.vinctustech.vsh.repl
+
+import sysl.fs.current_dir
+import sysl.io.{FdReader, Reader, stdin}
+import sysl.process.{foreground_group, process_group, set_foreground_group, set_process_group}
+import sysl.signal.{INT, QUIT, TSTP, TTIN, TTOU, ignore, send, watch}
+import sysl.term.edit.{Editor, editor}
+import sysl.tty.{mode, raw_of, set_mode}
+import io.github.vinctustech.vsh.exec.run_script
+import io.github.vinctustech.vsh.jobs.{arrived, hang_up_stopped, report, restore_terminal,
+                                       save_terminal}
+import io.github.vinctustech.vsh.shell.{Exit, Next, Shell, Stopped}
+import io.github.vinctustech.vsh.syntax.{Script, SyntaxError, parse}
+
+/** Standard output for the line editor, flushed at every write so that the prompt and each echoed
+ * keystroke appear at once rather than when a newline reaches C's buffer.
+ */
+private struct Terminal
+end Terminal
+
+impl Fallible for Terminal
+
+impl Writer for Terminal
+    write(*self, bytes: []const u8)
+        stdout().write(bytes)
+        flush()
+
+/** Standard input for the line editor, read one byte at a time. The editor asks for many, and what
+ * it took past the end of a line would be lost to the program the line starts: a key typed ahead
+ * for that program, or a Ctrl-C meant to interrupt it.
+ */
+private struct Keys
+    input: FdReader
+end Keys
+
+impl Fallible for Keys
+    override failed(*self) -> bool = self.input.failed()
+
+impl Reader for Keys
+    read(*self, into: []u8) -> []const u8
+        if into.len == 0 then return into
+        self.input.read(into[0..<1])
+
+private syntax_message(shell: *Shell, error: SyntaxError) -> string = shell.report(error.message, error.at)
+
+/** Runs the whole of `text` as a script and answers the status the shell exits with. A syntax error
+ * anywhere stops it before anything runs; a command that cannot run stops it there.
+ */
+run_text(shell: *Shell, text: string) -> int
+    val script = parse(text) match
+        Ok(parsed) -> parsed
+        Err(error) ->
+            eprints(syntax_message(shell, error))
+            return 2
+
+    val result = run_script(shell, script)
+
+    flush()
+    result match
+        Ok(Exit(code)) -> code
+        Ok(Next) -> shell.status
+        Ok(Stopped) -> shell.status
+        Err(failure) ->
+            eprints(shell.report(failure.message, failure.at))
+            failure.status
+end run_text
+
+/** The prompt: the working directory, with the home directory shown as `~`, and the last status
+ * where it is not zero.
+ */
+prompt(shell: *Shell) -> string
+    var dir = current_dir().unwrap_or("?")
+
+    shell.lookup("HOME") match
+        Some(home) ->
+            if home != "" && home != "/" && (dir == home || dir.starts_with(s"${home}/")) then
+                dir = s"~${dir[home.len..]}"
+        None -> ()
+
+    if shell.status != 0 then s"${dir} [${shell.status}]> " else s"${dir}> "
+
+/** One line from the editor after `prompt`, with the terminal in raw mode only while the line is
+ * edited and then put back exactly as it was, so that every program the line starts finds the
+ * terminal in the shell's mode.
+ */
+private read_line(ed: *Editor, prompt: string) -> Option[string]
+    val saved = save_terminal()
+
+    // Raw before the prompt appears, so that nothing typed once it shows is read as a cooked line.
+    mode() match
+        Some(found) -> _ = set_mode(raw_of(found))
+        None -> ()
+    ed.sink.write(prompt.bytes)
+
+    val line = ed.getline()
+
+    saved match
+        Some(modes) -> restore_terminal(modes)
+        None -> ()
+    line
+
+/** The next command from the editor, parsed: a line, and while it is unfinished (an open quote, a
+ * trailing `|` or `&&`) the lines after it, each read after the prompt `> `. `None` where the input
+ * ended before a command began.
+ */
+read_command(ed: *Editor, prompt: string) -> Option[Result[Script, SyntaxError]]
+    var text = read_line(ed, prompt)?
+    var script = parse(text)
+
+    while script is Err(error) && error.incomplete
+        val more = read_line(ed, "> ") match
+            Some(line) -> line
+            None -> break
+
+        text = s"${text}\n${more}"
+        script = parse(text)
+
+    Some(script)
+
+/** Makes the shell a job-control shell: in the foreground of its terminal (stopping itself until
+ * it is, if started in the background), deaf to the keys that stop a job, and the leader of a
+ * process group of its own that holds the terminal. Answers the group that held the terminal
+ * before, to hand it back at the end.
+ *
+ * Ctrl-C and Ctrl-\ are counted (`watch`) rather than ignored: the shell survives them either
+ * way, and counting is what lets a key typed before a job has the terminal reach the job.
+ */
+private take_terminal(shell: *Shell) -> Option[int]
+    loop
+        foreground_group() match
+            Ok(group) -> if group == process_group() then break
+            Err(_) -> return None
+        _ = send(0, TTIN)
+
+    val original = process_group()
+
+    _ = ignore(TSTP)
+    _ = ignore(TTIN)
+    _ = ignore(TTOU)
+    shell.interrupts = watch(INT).ok()
+    shell.quits = watch(QUIT).ok()
+    _ = set_process_group()
+    if set_foreground_group(process_group()).is_err() then return None
+    shell.job_control = true
+    shell.terminal = save_terminal()
+    Some(original)
+end take_terminal
+
+/** Leaves the terminal as the shell found it: its mode, and with the group that had it. */
+private give_back(shell: *Shell, original: Option[int])
+    hang_up_stopped(shell)
+    shell.terminal match
+        Some(modes) -> restore_terminal(modes)
+        None -> ()
+    original match
+        Some(group) -> if group != process_group() then _ = set_foreground_group(group)
+        None -> ()
+
+/** The interactive session: read a line, run it, show the status in the next prompt. It ends at
+ * Ctrl-D on an empty line, or at `exit`.
+ *
+ * Each pipeline is a job with the terminal (see `io.github.vinctustech.vsh.exec`), so Ctrl-C and
+ * Ctrl-Z reach the job and not the shell. Before each prompt the jobs that ended or stopped are
+ * reported and the terminal is put back into the shell's mode, whatever a stopped or killed program
+ * left it in.
+ */
+interactive(shell: *Shell) -> int
+    val original = take_terminal(shell)
+    var input = Keys(stdin())
+    var out = Terminal()
+    var ed = editor(&input, &out)
+    val code = session(shell, &ed)
+
+    give_back(shell, original)
+    code
+
+private session(shell: *Shell, ed: *Editor) -> int
+    loop
+        if shell.job_control then report(shell)
+        shell.terminal match
+            Some(modes) -> restore_terminal(modes)
+            None -> ()
+
+        val script = read_command(ed, prompt(shell)) match
+            Some(result) -> result
+            None -> return shell.status
+
+        shell.lines += 1
+        // What was counted while the shell held the terminal before the line was entered is
+        // nobody's.
+        arrived(shell.interrupts)
+        arrived(shell.quits)
+        script match
+            Err(error) ->
+                eprints(syntax_message(shell, error))
+                shell.status = 2
+            Ok(commands) ->
+                val result = run_script(shell, commands)
+
+                flush()
+                result match
+                    Ok(Exit(code)) -> return code
+                    Ok(Next) -> ()
+                    Ok(Stopped) -> ()
+                    Err(failure) ->
+                        eprints(shell.report(failure.message, failure.at))
+                        shell.status = failure.status
+end session

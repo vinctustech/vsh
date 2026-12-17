@@ -1,0 +1,288 @@
+module io.github.vinctustech.vsh.jobs
+
+import sysl.buf.{Buf, buf}
+import sysl.process.{process_group, set_foreground_group}
+import sysl.signal.{CONT, HUP, INT, QUIT, Watch, send}
+import io.github.vinctustech.vsh.shell.{Active, Done, Ended, Failure, Flow, Halted, Job, Killed,
+                                        Member, Next, Running, Shell, Stopped, Suspended,
+                                        TerminalModes}
+import io.github.vinctustech.vsh.syntax.Position
+
+// Jobs: pipelines the shell has started and keeps track of until they end. With job control each
+// job is a process group, and the foreground one holds the terminal.
+//
+// `sysl.process` reports how a child ended but never that it stopped, and `sysl.tty` saves only a
+// few of a terminal's settings, so both come from the shim in `__posix__/jobs.c`. See FINDINGS.md.
+
+private extern "vsh_wait" c_wait(pid: i32, block: int, untraced: int, how: *int,
+                                 value: *int) -> i32
+private extern "vsh_terminal_save" c_save(into: *u8, capacity: usize) -> int
+private extern "vsh_terminal_restore" c_restore(from: *u8) -> int
+
+// What `vsh_wait` writes into `how`.
+private const exited: int = 0
+private const signalled: int = 1
+private const stopped: int = 2
+private const continued: int = 3
+
+/** Whether the signal `watched` counts has arrived since this was last asked. */
+arrived(watched: Option[&Watch]) -> bool = watched match
+    Some(watch) ->
+        var watching = watch
+
+        watching.take()
+    None -> false
+
+/** The terminal's whole mode, or `None` where standard input is not a terminal. */
+save_terminal() -> Option[TerminalModes]
+    var modes = TerminalModes([0; 256])
+
+    if c_save(&modes.bytes[0], 256) != 0 then return None
+    Some(modes)
+
+restore_terminal(modes: TerminalModes)
+    var copy = modes
+
+    _ = c_restore(&copy.bytes[0])
+
+/** One change `vsh_wait` reported for `pid`, or `None` where there was none or nothing to wait
+ * for.
+ */
+private waited(pid: int, block: bool, untraced: bool) -> Option[(int, int, int)]
+    var how = 0
+    var value = 0
+    val got = c_wait(i32(pid), if block then 1 else 0, if untraced then 1 else 0, &how, &value)
+
+    if got <= 0 then None else Some((int(got), how, value))
+
+/** Records in `job` what happened to its process `pid`. */
+private changed(job: *Job, pid: int, how: int, value: int)
+    for index in 0..<job.members.len()
+        if job.members[index].pid == pid
+            val state = if how == exited then Ended(value)
+                elif how == signalled then Killed(value)
+                elif how == stopped then Halted(value)
+                else Running
+
+            job.members[index] = Member(pid, state)
+            if how == continued then job.shown_stopped = false
+
+/** Every process the shell is waiting for that has ended, stopped or continued, recorded without
+ * blocking.
+ */
+poll(shell: *Shell)
+    for index in 0..<shell.jobs.len()
+        var job = shell.jobs[index]
+
+        for member in job.members
+            if member.state.finished() then continue
+
+            loop
+                waited(member.pid, false, shell.job_control) match
+                    Some((pid, how, value)) -> changed(&job, pid, how, value)
+                    None -> break
+        shell.jobs[index] = job
+
+/** The marker `jobs` shows after a job's number: `+` for the current job, the one `fg` and `bg`
+ * take by default, `-` for the one before it, and a blank for the rest. Stopped jobs come first,
+ * then the most recently stopped or backgrounded.
+ */
+private rank(shell: *Shell, order: int) -> Option[usize]
+    var taken: Buf[usize] = buf()
+
+    for _ in 0..order
+        var best: Option[usize] = None
+
+        for index in 0..<shell.jobs.len()
+            val job = shell.jobs[index]
+
+            if job.number == 0 || chosen(taken, index) then continue
+            best = best match
+                None -> Some(index)
+                Some(other) ->
+                    val rival = shell.jobs[other]
+                    val stopped_first = job.state() == Suspended && rival.state() != Suspended
+                    val same_kind = (job.state() == Suspended) == (rival.state() == Suspended)
+
+                    if stopped_first || (same_kind && job.touched > rival.touched) then Some(index)
+                    else Some(other)
+        best match
+            Some(index) -> taken.push(index)
+            None -> return None
+    Some(taken[taken.len() - 1])
+end rank
+
+current(shell: *Shell) -> Option[usize] = rank(shell, 0)
+
+private chosen(taken: Buf[usize], index: usize) -> bool
+    for each in taken
+        if each == index then return true
+    false
+
+private is_index(found: Option[usize], index: usize) -> bool = found match
+    Some(other) -> other == index
+    None -> false
+
+private marker(shell: *Shell, index: usize) -> string
+    if is_index(current(shell), index) then return "+"
+    if is_index(rank(shell, 1), index) then return "-"
+    " "
+
+/** A job as `jobs` and the reports before a prompt show it: `[1]+ Stopped  sleep 30`. */
+describe_job(shell: *Shell, index: usize) -> string
+    val job = shell.jobs[index]
+    val state = job.state() match
+        Active -> "Running"
+        Suspended -> "Stopped"
+        Done -> job.last() match
+            Killed(signal) -> s"Killed (signal ${signal})"
+            Ended(0) -> "Done"
+            else s"Done (status ${job.status()})"
+    val text = if job.state() == Active then s"${job.text} &" else job.text
+
+    s"[${job.number}]${marker(shell, index)} ${state}  ${text}\n"
+
+/** The jobs that have ended or stopped since they were last reported, each shown once; an ended
+ * one is forgotten. Run before every prompt.
+ */
+report(shell: *Shell)
+    poll(shell)
+
+    var index: usize = 0
+
+    while index < shell.jobs.len()
+        val job = shell.jobs[index]
+
+        if job.state() == Done
+            eprints(describe_job(shell, index))
+            shell.jobs.remove(index)
+            continue
+        if job.state() == Suspended && !job.shown_stopped
+            eprints(describe_job(shell, index))
+            shell.jobs[index].shown_stopped = true
+        index += 1
+end report
+
+/** The number a job is shown with: one more than the highest in use. */
+next_number(shell: *Shell) -> int
+    var highest = 0
+
+    for job in shell.jobs
+        if job.number > highest then highest = job.number
+    highest + 1
+
+/** Marks the job at `index` as just stopped or backgrounded, numbering it if it has no number. */
+touch(shell: *Shell, index: usize)
+    if shell.jobs[index].number == 0 then shell.jobs[index].number = next_number(shell)
+    shell.serial += 1
+    shell.jobs[index].touched = shell.serial
+
+/** Waits while the job at `index` runs in the foreground, until it ends or, under job control,
+ * stops. The shell then takes the terminal back. A stopped job is numbered, reported and kept, and
+ * answers `Stopped`; an ended one is forgotten. `$status` is the job's either way.
+ */
+run_foreground(shell: *Shell, index: usize) -> Flow
+    var job = shell.jobs[index]
+
+    while job.state() == Active
+        if job.pgid > 0
+            waited(-job.pgid, true, true) match
+                Some((pid, how, value)) -> changed(&job, pid, how, value)
+                None -> break
+        else
+            for position in 0..<job.members.len()
+                val pid = job.members[position].pid
+
+                if job.members[position].state.finished() then continue
+                waited(pid, true, false) match
+                    Some((ended, how, value)) -> changed(&job, ended, how, value)
+                    None -> changed(&job, pid, exited, 1)
+
+    // A process the wait could not find is not coming back.
+    for position in 0..<job.members.len()
+        if job.members[position].state is Running then
+            job.members[position] = Member(job.members[position].pid, Ended(1))
+
+    shell.jobs[index] = job
+    shell.status = job.status()
+    if shell.job_control then _ = set_foreground_group(process_group())
+
+    if job.state() == Suspended
+        shell.jobs[index].modes = save_terminal()
+        shell.jobs[index].shown_stopped = true
+        touch(shell, index)
+        // The terminal echoed the key that stopped the job and no newline.
+        eprints(s"\n${describe_job(shell, index)}")
+        return Stopped
+
+    // A program ended by Ctrl-C or Ctrl-\ leaves the cursor after the echoed key, while one that
+    // exited may have changed the terminal on purpose (`stty`), and the shell keeps that.
+    if shell.job_control
+        job.last() match
+            Killed(signal) -> if signal == INT || signal == QUIT then prints("\n")
+            else shell.terminal = save_terminal()
+    shell.jobs.remove(index)
+    Next
+end run_foreground
+
+/** Sends the job at `index` a `SIGCONT` and records it as running again. */
+resume(shell: *Shell, index: usize)
+    var job = shell.jobs[index]
+
+    _ = send(i64(-job.pgid), CONT)
+    for position in 0..<job.members.len()
+        if job.members[position].state is Halted(_) then
+            job.members[position] = Member(job.members[position].pid, Running)
+    job.shown_stopped = false
+    shell.jobs[index] = job
+
+/** The job a `fg`, `bg` or `wait` argument names: `%n`, `%+` or `%%` for the current job, `%-` for
+ * the previous one, or the current job when there is no argument.
+ */
+find_job(shell: *Shell, command: string, args: Buf[string], at: Position) -> Result[usize, Failure]
+    if args.len() > 2 then return Err(Failure(s"${command} takes at most one job", 2, at))
+    poll(shell)
+
+    val named = if args.len() == 2 then args[1] else "%+"
+
+    if named == "%+" || named == "%%"
+        return current(shell) match
+            Some(index) -> Ok(index)
+            None -> Err(Failure(s"${command}: there is no current job", 1, at))
+    if named == "%-"
+        return rank(shell, 1) match
+            Some(index) -> Ok(index)
+            None -> Err(Failure(s"${command}: there is no previous job", 1, at))
+
+    if named.starts_with("%") && named.len > 1
+        var number = 0
+
+        for character in named[1..].chars
+            if character < '0' || character > '9' then
+                return Err(not_a_job(command, named, at))
+            number = number * 10 + int(u32(character) - u32('0'))
+        for index in 0..<shell.jobs.len()
+            if shell.jobs[index].number == number then return Ok(index)
+        return Err(Failure(s"${command}: ${named}: there is no such job", 1, at))
+
+    Err(not_a_job(command, named, at))
+end find_job
+
+private not_a_job(command: string, named: string, at: Position) -> Failure =
+    Failure(s"${command}: '${named}' is not a job; write %n, %+ or %-", 2, at)
+
+/** Whether any job is stopped. */
+any_stopped(shell: *Shell) -> bool
+    poll(shell)
+    for job in shell.jobs
+        if job.state() == Suspended then return true
+    false
+
+/** Stopped jobs would never run again once the shell has gone, so each is sent `SIGHUP` and then
+ * `SIGCONT` to see it.
+ */
+hang_up_stopped(shell: *Shell)
+    for job in shell.jobs
+        if job.pgid > 0 && job.state() == Suspended
+            _ = send(i64(-job.pgid), HUP)
+            _ = send(i64(-job.pgid), CONT)

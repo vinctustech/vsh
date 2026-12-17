@@ -7,6 +7,11 @@ vsh is not a POSIX `sh`. Its arguments are never split on spaces, patterns that 
 errors, and failures are reported rather than ignored. See [ROADMAP.md](ROADMAP.md) for the
 language and milestones.
 
+## Layout
+
+`bin/vsh.sysl` is the executable, and the shell's modules are under `io/github/vinctustech/vsh/`
+(`io.github.vinctustech.vsh.syntax` and the rest). [ROADMAP.md](ROADMAP.md) lists them.
+
 ## Building
 
 ```
@@ -25,8 +30,9 @@ cmd | ./vsh            the commands on standard input
 ## Testing
 
 ```
-sysl run tests/run.sysl    transcript tests (builds vsh first)
-sysl test                  unit tests
+sysl run tests/run.sysl                    transcript tests (builds vsh first)
+sysl run tests/run.sysl -- --interactive   and the job-control tests, through expect
+sysl test                                  unit tests
 ```
 
 ## License
