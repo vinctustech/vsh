@@ -1,0 +1,34 @@
+# vsh
+
+vsh is an interactive shell written in [sysl](https://sysl.sh). It is the native shell of
+[VOS](https://github.com/vinctustech/vos), and it runs on macOS as an ordinary shell.
+
+vsh is not a POSIX `sh`. Its arguments are never split on spaces, patterns that match nothing are
+errors, and failures are reported rather than ignored. See [ROADMAP.md](ROADMAP.md) for the
+language and milestones.
+
+## Building
+
+```
+sysl build -o vsh
+```
+
+## Running
+
+```
+./vsh                  an interactive session when standard input is a terminal
+./vsh script.vsh       a script
+./vsh -c 'text'        the text as a script
+cmd | ./vsh            the commands on standard input
+```
+
+## Testing
+
+```
+sysl run tests/run.sysl    transcript tests (builds vsh first)
+sysl test                  unit tests
+```
+
+## License
+
+ISC. See [LICENSE](LICENSE).

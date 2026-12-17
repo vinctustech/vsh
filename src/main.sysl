@@ -1,0 +1,53 @@
+// vsh: an interactive shell, a script file, `-c text`, or commands read from standard input.
+
+import sysl.fs.{IoError, read_text}
+import sysl.io.{read_all, stdin}
+import sysl.text.from_utf8
+import sysl.tty.mode
+import src.repl.{interactive, run_text}
+import src.shell.new_shell
+
+private const usage = "usage: vsh [file | -c text]\n"
+
+main(args: []string)
+    if args.len == 1
+        if mode().is_some()
+            var shell = new_shell("")
+
+            exit(interactive(&shell))
+
+        // The whole of standard input is read before anything runs, so a program the script starts
+        // does not read the rest of the script as its own input.
+        var input = stdin()
+        val bytes = read_all(&input)
+        val text = from_utf8(bytes.view()) match
+            Ok(contents) -> contents
+            Err(error) ->
+                eprints(s"vsh: stdin: not UTF-8 at byte ${error.offset}\n")
+                exit(2)
+        var shell = new_shell("stdin")
+
+        exit(run_text(&shell, text))
+
+    if args[1] == "-c"
+        if args.len != 3
+            eprints(usage)
+            exit(2)
+
+        var shell = new_shell("-c")
+
+        exit(run_text(&shell, args[2]))
+
+    if args[1].starts_with("-") || args.len > 2
+        eprints(usage)
+        exit(2)
+
+    val path = args[1]
+    val text = read_text(path) match
+        Ok(contents) -> contents
+        Err(error) ->
+            eprints(s"vsh: ${path}: ${error.message()}\n")
+            exit(if error == IoError.NotFound then 127 else 126)
+    var shell = new_shell(path)
+
+    exit(run_text(&shell, text))

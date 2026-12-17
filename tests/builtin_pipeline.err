@@ -1,0 +1,1 @@
+vsh: builtin_pipeline.vsh:2:1: pwd: a builtin cannot be a stage of a pipeline

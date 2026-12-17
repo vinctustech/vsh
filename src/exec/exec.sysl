@@ -1,0 +1,303 @@
+module src.exec
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{File, IoError, append, create, executable, is_file, metadata, open, open_options, open_with}
+import sysl.process.{Spawned, Status, Stdio, pipe, spawn}
+import sysl.text.split
+import src.builtins.{is_builtin, run_builtin}
+import src.expand.{expand, expand_all}
+import src.shell.{Exit, Failure, Flow, Next, Shell}
+import src.syntax.{And, Assign, AssignKind, Chain, Or, Pipeline, Position, Redirect, RedirectKind, Script, Simple, Word}
+
+// Running a parsed script. Every program is started with `sysl.process.spawn`: a pipeline spawns each
+// stage with its streams on pipes and files, then waits for every stage.
+
+/** Where one of a command's three streams goes: where the shell's own does, or a file or pipe. */
+enum Target
+    Inherit
+    Into(file: File)
+
+/** A command's three streams, and the files opened for its redirects, which are closed once the
+ * command has its own copies.
+ */
+struct Streams
+    input: Target
+    output: Target
+    error: Target
+    opened: Buf[File]
+
+    close_opened(*self)
+        for index in 0..<self.opened.len()
+            var file = self.opened[index]
+
+            _ = file.close()
+        self.opened.clear()
+end Streams
+
+private close_target(target: Target)
+    target match
+        Into(opened) ->
+            var file = opened
+
+            _ = file.close()
+        Inherit -> ()
+
+/** The file at `path` opened for a redirect, or the failure that names it. */
+private opened_for(kind: RedirectKind, path: string, at: Position) -> Result[File, Failure]
+    val result = kind match
+        RedirectKind.Input -> open(path)
+        RedirectKind.Output -> create(path)
+        RedirectKind.ErrorOutput -> create(path)
+        else append(path)
+
+    result match
+        Ok(file) -> Ok(file)
+        Err(error) -> Err(Failure(s"${path}: ${error.message()}", 1, at))
+
+/** The shell's own standard output as a file, for `2>&1` where standard output is not redirected.
+ *
+ * `sysl.process.Stdio` has no way to name the shell's own standard output as the place a child's
+ * standard error goes, so the descriptor is reopened through `/dev/fd/1`. See FINDINGS.md.
+ */
+private shell_output(at: Position) -> Result[File, Failure]
+    open_with("/dev/fd/1", open_options().write()) match
+        Ok(file) -> Ok(file)
+        Err(error) -> Err(Failure(s"2>&1: ${error.message()}", 1, at))
+
+/** Applies `redirects` to `streams` from left to right, so that `> f 2>&1` sends both streams to `f`
+ * and `2>&1 > f` sends standard error where standard output went before `f`.
+ */
+apply_redirects(shell: *Shell, redirects: Buf[Redirect], streams: *Streams) -> Result[unit, Failure]
+    for redirect in redirects
+        if redirect.kind == RedirectKind.ErrorToOutput
+            streams.error = streams.output match
+                Into(file) -> Into(file)
+                Inherit ->
+                    val file = shell_output(redirect.at)?
+
+                    streams.opened.push(file)
+                    Into(file)
+            continue
+
+        val path = expand(shell, redirect.target)?
+        val file = opened_for(redirect.kind, path, redirect.at)?
+
+        streams.opened.push(file)
+        redirect.kind match
+            RedirectKind.Input -> streams.input = Into(file)
+            RedirectKind.Output -> streams.output = Into(file)
+            RedirectKind.Append -> streams.output = Into(file)
+            else streams.error = Into(file)
+    Ok(())
+end apply_redirects
+
+private input_stdio(target: Target) -> Stdio = target match
+    Inherit -> Stdio.Inherit
+    Into(file) -> Stdio.FromFile(file)
+
+private output_stdio(target: Target) -> Stdio = target match
+    Inherit -> Stdio.Inherit
+    Into(file) -> Stdio.ToFile(file)
+
+/** The status `$status` gives for how a program ended: its exit status, or 128 plus the signal that
+ * ended it.
+ */
+status_of(status: Status) -> int = status match
+    Status.Exited(code) -> code
+    Status.Signalled(signal) -> 128 + signal
+    Status.TimedOut -> 128 + 9
+
+/** Whether `path`, which names a file directly, can be run; the failure says why not. */
+private runnable(path: string, at: Position) -> Result[string, Failure]
+    metadata(path) match
+        Ok(meta) ->
+            if meta.is_dir() then return Err(Failure(s"${path}: is a directory", 126, at))
+            if !executable(path) then return Err(Failure(s"${path}: permission denied", 126, at))
+            Ok(path)
+        Err(IoError.NotFound) -> Err(Failure(s"${path}: no such file or directory", 127, at))
+        Err(error) -> Err(Failure(s"${path}: ${error.message()}", 126, at))
+
+/** The file the command `name` runs: `name` itself where it holds a `/`, or else the first executable
+ * file of that name in a directory of `$PATH`.
+ */
+resolve(shell: *Shell, name: string, at: Position) -> Result[string, Failure]
+    if name.contains("/") then return runnable(name, at)
+
+    var denied = false
+
+    if name != ""
+        shell.lookup("PATH") match
+            Some(path) ->
+                for entry in split(path, ":")
+                    val dir = if entry == "" then "." else entry
+                    val candidate = s"${dir}/${name}"
+
+                    if is_file(candidate)
+                        if executable(candidate) then return Ok(candidate)
+                        denied = true
+            None -> ()
+
+    if denied then Err(Failure(s"${name}: permission denied", 126, at))
+    else Err(Failure(s"${if name == "" then "''" else name}: command not found", 127, at))
+end resolve
+
+/** A stage of a pipeline ready to start: the file it runs, its arguments, and its redirects. */
+private struct Prepared
+    program: string
+    args: Buf[string]
+    redirects: Buf[Redirect]
+    at: Position
+
+private assign(shell: *Shell, kind: AssignKind, name: string, value: Word, at: Position) -> Result[Flow, Failure]
+    if name == "status" then return Err(Failure("'status' is set by the shell and cannot be assigned", 2, at))
+
+    val text = expand(shell, value)?
+
+    shell.assign(name, text, kind == AssignKind.Export)
+    shell.status = 0
+    Ok(Next)
+
+/** A builtin, with its redirects applied: what it prints goes where its standard output does. */
+private builtin(shell: *Shell, args: Buf[string], redirects: Buf[Redirect], at: Position) -> Result[Flow, Failure]
+    var streams = Streams(Inherit, Inherit, Inherit, buf())
+
+    apply_redirects(shell, redirects, &streams) match
+        Ok(_) -> ()
+        Err(error) ->
+            streams.close_opened()
+            return Err(error)
+
+    val result = streams.output match
+        Into(opened) ->
+            var file = opened
+
+            run_builtin(shell, args, &file, at)
+        Inherit -> run_builtin(shell, args, stdout(), at)
+
+    streams.close_opened()
+
+    val flow = result?
+
+    shell.status = 0
+    Ok(flow)
+end builtin
+
+private spawn_failure(program: string, error: IoError, at: Position) -> Failure = error match
+    IoError.NotFound -> Failure(s"${program}: no such file or directory", 127, at)
+    IoError.PermissionDenied -> Failure(s"${program}: permission denied", 126, at)
+    else Failure(s"${program}: ${error.message()}", 126, at)
+
+/** Stops and reaps every started stage of a pipeline that could not be started in full. */
+private abandon(children: Buf[&Spawned])
+    for child in children
+        var running = child
+
+        _ = running.kill()
+        _ = running.wait()
+
+run_pipeline(shell: *Shell, pipeline: Pipeline) -> Result[Flow, Failure]
+    val stages = pipeline.stages
+
+    // Every stage's words are expanded and its program found before the first stage starts.
+    var prepared: Buf[Prepared] = buf()
+
+    for stage in stages
+        stage match
+            Assign(kind, name, value, at) -> return assign(shell, kind, name, value, at)
+            Simple(words, redirects, at) ->
+                val args = expand_all(shell, words)?
+
+                if is_builtin(args[0])
+                    if stages.len() == 1 then return builtin(shell, args, redirects, at)
+                    return Err(Failure(s"${args[0]}: a builtin cannot be a stage of a pipeline", 2, at))
+                prepared.push(Prepared(resolve(shell, args[0], at)?, args, redirects, at))
+
+    val env = shell.environment()
+    var children: Buf[&Spawned] = buf()
+    var previous: Target = Inherit
+
+    for index in 0..<prepared.len()
+        val stage = prepared[index]
+        var streams = Streams(previous, Inherit, Inherit, buf())
+        var next: Target = Inherit
+
+        if index + 1 < prepared.len()
+            pipe() match
+                Ok((read_end, write_end)) ->
+                    streams.output = Into(write_end)
+                    next = Into(read_end)
+                Err(error) ->
+                    close_target(previous)
+                    abandon(children)
+                    return Err(Failure(s"cannot make a pipe: ${error.message()}", 1, stage.at))
+
+        // The pipe's ends are held apart from the streams, since a redirect may replace a stream.
+        val pipe_in = previous
+        val pipe_out = streams.output
+
+        apply_redirects(shell, stage.redirects, &streams) match
+            Ok(_) -> ()
+            Err(error) ->
+                streams.close_opened()
+                close_target(pipe_in)
+                close_target(pipe_out)
+                close_target(next)
+                abandon(children)
+                return Err(error)
+
+        flush()
+
+        val started = spawn(stage.program, stage.args.view()[1..], env = env.view(), inherit_env = false,
+                            stdin = input_stdio(streams.input), stdout = output_stdio(streams.output),
+                            stderr = output_stdio(streams.error))
+
+        streams.close_opened()
+        close_target(pipe_in)
+        close_target(pipe_out)
+
+        started match
+            Ok(child) -> children.push(child)
+            Err(error) ->
+                close_target(next)
+                abandon(children)
+                return Err(spawn_failure(stage.program, error, stage.at))
+
+        previous = next
+
+    var last = 0
+
+    for child in children
+        var running = child
+
+        last = running.wait() match
+            Ok(status) -> status_of(status)
+            Err(_) -> 1
+
+    shell.status = last
+    Ok(Next)
+end run_pipeline
+
+run_chain(shell: *Shell, chain: Chain) -> Result[Flow, Failure]
+    val first = run_pipeline(shell, chain.first)?
+
+    if first is Exit(_) then return Ok(first)
+
+    for link in chain.rest
+        val runs = link.connector match
+            And -> shell.status == 0
+            Or -> shell.status != 0
+
+        if runs
+            val flow = run_pipeline(shell, link.pipeline)?
+
+            if flow is Exit(_) then return Ok(flow)
+    Ok(Next)
+end run_chain
+
+/** Runs every chain of `script` in order, until one exits the shell or fails to run. */
+run_script(shell: *Shell, script: Script) -> Result[Flow, Failure]
+    for chain in script.chains
+        val flow = run_chain(shell, chain)?
+
+        if flow is Exit(_) then return Ok(flow)
+    Ok(Next)

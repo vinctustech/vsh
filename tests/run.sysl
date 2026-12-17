@@ -1,0 +1,125 @@
+// vsh's transcript tests. Run from the repository's root:
+//
+//     sysl run tests/run.sysl
+//
+// It builds `vsh` with `sysl build -o vsh` (or uses the binary `VSH_BINARY` names), then runs every
+// `tests/<name>.vsh` as a script, `vsh <name>.vsh`, in a fresh temporary directory holding a copy of
+// it, with standard input from /dev/null. The test passes when the script's standard output is
+// `<name>.out`, its standard error is `<name>.err` (nothing where there is no such file) and its exit
+// status is `<name>.status` (0 where there is none).
+//
+// A script sees two variables of the runner's: `HOME`, the test's own directory, and `VSH`, the
+// binary under test, for a test that runs vsh itself (`$VSH -c '...'`). The test's directory is
+// written `<dir>` in what it prints, so a test may print a path beneath it.
+//
+// It prints each failure with the first line that differs, then one line of totals, and exits 1
+// where any test failed.
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_get
+import sysl.fs.{current_dir, entries, exists, make_temp_dir, read_bytes, read_text, remove_dir_all, set_current_dir, write_bytes}
+import sysl.process.{Status, Stdio, Var, capture}
+import sysl.text.from_utf8_lossy
+
+// The milliseconds a test may run.
+val TIME_LIMIT = 10000
+
+// The test names: every `tests/<name>.vsh`, sorted.
+tests() -> Buf[string]
+    var names: Buf[string] = buf()
+
+    for file in entries("tests").unwrap()
+        if file.ends_with(".vsh") then names.push(file[0..<file.len - 4])
+    names.sort_stable()
+    names
+
+// The text of `path`, or `fallback` where there is no such file.
+text_or(path: string, fallback: string) -> string =
+    if exists(path) then read_text(path).unwrap() else fallback
+
+// Where `got` first differs from `want`: the line's number and both lines.
+first_difference(got: string, want: string) -> string
+    val g = got.split("\n")
+    val w = want.split("\n")
+    var i: usize = 0
+
+    while i < g.len && i < w.len && g[i] == w[i] do i += 1
+
+    val gl = if i < g.len then g[i] else "(the end)"
+    val wl = if i < w.len then w[i] else "(the end)"
+
+    s"line ${i + 1}\n  got:  ${gl}\n  want: ${wl}"
+
+// What the test `name` did that its files do not say, or None.
+run_test(vsh: string, name: string) -> Option[string]
+    val dir = make_temp_dir("vsh-test").unwrap()
+
+    write_bytes(s"${dir}/${name}.vsh", read_bytes(s"tests/${name}.vsh").unwrap()).unwrap()
+
+    // The directory as the test sees it, every symbolic link resolved (`/var` is `/private/var`).
+    val here = current_dir().unwrap()
+
+    set_current_dir(dir).unwrap()
+
+    val real = current_dir().unwrap()
+
+    set_current_dir(here).unwrap()
+
+    var env: Buf[Var] = buf()
+
+    env.push(Var("HOME", real))
+    env.push(Var("VSH", vsh))
+
+    val r = capture(vsh, [s"${name}.vsh"], dir = dir, env = env.view(), stderr = true, timeout = TIME_LIMIT,
+                    stdin = Stdio.FromPath("/dev/null")).unwrap()
+
+    remove_dir_all(dir).unwrap()
+
+    val out = from_utf8_lossy(r.bytes).replace_all(real, "<dir>")
+    val err = from_utf8_lossy(r.err_bytes.unwrap_or([])).replace_all(real, "<dir>")
+    val got_status = r.status match
+        Status.Exited(code) -> s"${code}"
+        Status.Signalled(signal) -> s"killed by signal ${signal}"
+        Status.TimedOut -> s"still running after ${TIME_LIMIT / 1000} s"
+    val want_status = text_or(s"tests/${name}.status", "0").trim()
+
+    if out != text_or(s"tests/${name}.out", "") then return Some(s"stdout, ${first_difference(out, text_or(s"tests/${name}.out", ""))}")
+    if err != text_or(s"tests/${name}.err", "") then return Some(s"stderr, ${first_difference(err, text_or(s"tests/${name}.err", ""))}")
+    if got_status != want_status then return Some(s"exit status ${got_status}, not ${want_status}")
+    None
+end run_test
+
+main()
+    if !exists("sysl.hocon") || !exists("tests/run.sysl")
+        println("run this from vsh's root: sysl run tests/run.sysl")
+        exit(1)
+
+    val root = current_dir().unwrap()
+    val vsh = env_get("VSH_BINARY") match
+        Some(path) -> path
+        None ->
+            val built = capture("sysl", ["build", "-o", "vsh"], stderr = true, stdin = Stdio.FromPath("/dev/null")).unwrap()
+
+            if !built.status.ok()
+                println(s"sysl build failed:\n${built.err.unwrap_or("")}${built.text}")
+                exit(1)
+            s"${root}/vsh"
+
+    var passed = 0
+    var failed = 0
+
+    for name in tests()
+        if !exists(s"tests/${name}.out")
+            println(s"FAILED tests/${name}.vsh: no tests/${name}.out beside it")
+            failed += 1
+            continue
+
+        run_test(vsh, name) match
+            Some(why) ->
+                println(s"FAILED tests/${name}.vsh: ${why}")
+                failed += 1
+            None -> passed += 1
+
+    println(s"vsh tests: ${passed + failed} tests, ${passed} passed, ${failed} failed")
+    flush()
+    exit(if failed > 0 then 1 else 0)

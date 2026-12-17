@@ -1,0 +1,296 @@
+module src.syntax
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
+
+enum TokenKind
+    WordToken
+    Pipe                  // |
+    AndAnd                // &&
+    OrOr                  // ||
+    Semicolon             // ;
+    Newline
+    Less                  // <
+    Greater               // >
+    GreaterGreater        // >>
+    ErrorGreater          // 2>
+    ErrorGreaterGreater   // 2>>
+    ErrorToOutput         // 2>&1
+    End
+
+/** What a token is called in a message. */
+describe(kind: TokenKind) -> string = kind match
+    WordToken -> "a word"
+    Pipe -> "'|'"
+    AndAnd -> "'&&'"
+    OrOr -> "'||'"
+    Semicolon -> "';'"
+    Newline -> "a newline"
+    Less -> "'<'"
+    Greater -> "'>'"
+    GreaterGreater -> "'>>'"
+    ErrorGreater -> "'2>'"
+    ErrorGreaterGreater -> "'2>>'"
+    ErrorToOutput -> "'2>&1'"
+    End -> "the end of the input"
+
+struct Token
+    kind: TokenKind
+    // The word for a `WordToken`; an empty one for every other kind.
+    word: Word
+    at: Position
+
+private[syntax] error_at(message: string, at: Position, incomplete: bool = false) -> SyntaxError =
+    SyntaxError(message, at, incomplete)
+
+private is_blank(character: char) -> bool = character == ' ' || character == '\t'
+
+private is_name_start(character: char) -> bool =
+    (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || character == '_'
+
+private is_name_char(character: char) -> bool = is_name_start(character) || (character >= '0' && character <= '9')
+
+/** Whether `character` ends a word written outside quotes. */
+private ends_word(character: char) -> bool =
+    is_blank(character) || character == '\n' || character == ';' || character == '&' || character == '|' ||
+    character == '<' || character == '>'
+
+/** Whether `name` is a variable name: a letter or `_`, then letters, digits and `_`. */
+is_name(name: string) -> bool
+    var first = true
+
+    for character in name.chars
+        if first && !is_name_start(character) then return false
+        if !first && !is_name_char(character) then return false
+        first = false
+    !first
+
+/** The pieces of a word as they are read: literal text gathered until a variable interrupts it. */
+private struct WordBuilder
+    parts: Buf[Part]
+    text: StrBuilder
+    pending: bool
+
+    push_char(*self, character: char)
+        self.text.push_char(character)
+        self.pending = true
+
+    flush(*self)
+        if self.pending
+            self.parts.push(Literal(self.text.finish()))
+            self.text = str_builder()
+            self.pending = false
+
+    variable(*self, name: string, at: Position)
+        self.flush()
+        self.parts.push(Variable(name, at))
+end WordBuilder
+
+struct Lexer
+    chars: Buf[char]
+    index: usize
+    line: int
+    column: int
+
+    /** The character `ahead` places past the current one, or NUL past the end. */
+    peek(self, ahead: usize = 0) -> char =
+        if self.index + ahead < self.chars.len() then self.chars[self.index + ahead] else '\u{0}'
+
+    at_end(self) -> bool = self.index >= self.chars.len()
+
+    position(self) -> Position = Position(self.line, self.column)
+
+    advance(*self) -> char
+        val character = self.chars[self.index]
+
+        self.index += 1
+        if character == '\n'
+            self.line += 1
+            self.column = 1
+        else
+            self.column += 1
+        character
+
+    /** Blanks, comments and escaped newlines before the next token. */
+    skip_space(*self)
+        loop
+            if self.at_end() then return
+
+            val character = self.peek()
+
+            if is_blank(character) then
+                self.advance()
+            elif character == '\\' && self.peek(1) == '\n' then
+                self.advance()
+                self.advance()
+            elif character == '#' then
+                while !self.at_end() && self.peek() != '\n' do self.advance()
+            else
+                return
+    end skip_space
+
+    operator(*self, kind: TokenKind, length: usize, at: Position) -> Token
+        for _ in 0..<length do self.advance()
+        Token(kind, Word(buf(), false, at), at)
+
+    next_token(*self) -> Result[Token, SyntaxError]
+        self.skip_space()
+
+        val at = self.position()
+
+        if self.at_end() then return Ok(Token(End, Word(buf(), false, at), at))
+
+        val character = self.peek()
+        val next = self.peek(1)
+
+        if character == '\n' then return Ok(self.operator(Newline, 1, at))
+        if character == ';' then return Ok(self.operator(Semicolon, 1, at))
+        if character == '&'
+            if next == '&' then return Ok(self.operator(AndAnd, 2, at))
+            return Err(error_at("'&' (running a job in the background) is not supported yet", at))
+        if character == '|'
+            if next == '|' then return Ok(self.operator(OrOr, 2, at))
+            if next == '>' then return Err(error_at("'|>' (a value pipe) is not supported yet", at))
+            return Ok(self.operator(Pipe, 1, at))
+        if character == '<'
+            if next == '<' then return Err(error_at("'<<' (a here-document) is not supported", at))
+            return Ok(self.operator(Less, 1, at))
+        if character == '>'
+            if next == '>' then return Ok(self.operator(GreaterGreater, 2, at))
+            if next == '&' then return Err(error_at("'>&' is not supported; the one stream duplication is '2>&1'", at))
+            return Ok(self.operator(Greater, 1, at))
+        if character == '2' && next == '>'
+            val third = self.peek(2)
+
+            if third == '>' then return Ok(self.operator(ErrorGreaterGreater, 3, at))
+            if third == '&'
+                if self.peek(3) == '1' && (self.index + 4 >= self.chars.len() || ends_word(self.peek(4))) then
+                    return Ok(self.operator(ErrorToOutput, 4, at))
+                return Err(error_at("the one stream duplication is '2>&1'", at))
+            return Ok(self.operator(ErrorGreater, 2, at))
+
+        val word = self.word(at)?
+
+        Ok(Token(WordToken, word, at))
+    end next_token
+
+    /** A word, from its first character to the blank or operator that ends it. */
+    word(*self, at: Position) -> Result[Word, SyntaxError]
+        var builder = WordBuilder(buf(), str_builder(), false)
+        var bare = true
+
+        if self.peek() == '~' then
+            return Err(error_at("'~' at the start of a word is reserved for the home directory, which vsh does not expand yet; quote it or use $HOME", at))
+
+        loop
+            if self.at_end() then break
+
+            val character = self.peek()
+
+            if ends_word(character) then break
+
+            val here = self.position()
+
+            if character == '\''
+                bare = false
+                self.advance()
+                loop
+                    if self.at_end() then return Err(error_at("a quote opened here is never closed", here, true))
+                    val next = self.advance()
+                    if next == '\'' then break
+                    builder.push_char(next)
+            elif character == '"'
+                bare = false
+                self.advance()
+                self.quoted(&builder, here)?
+            elif character == '\\'
+                bare = false
+                self.advance()
+                if self.at_end() then return Err(error_at("a '\\' at the end of the input escapes nothing", here, true))
+                val next = self.advance()
+                if next != '\n' then builder.push_char(next)
+            elif character == '$'
+                bare = false
+                self.variable(&builder)?
+            elif character == '*' || character == '?' || character == '['
+                return Err(error_at(s"an unquoted '${character}' is a pattern, which vsh does not expand yet; quote it to pass it as it is", here))
+            elif character == '(' || character == ')'
+                return Err(error_at(s"'${character}' is reserved for command substitution, which vsh does not have yet; quote it to pass it as it is", here))
+            elif character == '{' || character == '}'
+                return Err(error_at(s"'${character}' is reserved for blocks, which vsh does not have yet; quote it to pass it as it is", here))
+            else
+                builder.push_char(self.advance())
+
+        builder.flush()
+        Ok(Word(builder.parts, bare, at))
+    end word
+
+    /** The inside of a double-quoted string, its opening quote already read. */
+    private quoted(*self, builder: *WordBuilder, opened: Position) -> Result[unit, SyntaxError]
+        loop
+            if self.at_end() then return Err(error_at("a quote opened here is never closed", opened, true))
+
+            val character = self.peek()
+
+            if character == '"'
+                self.advance()
+                return Ok(())
+            elif character == '$'
+                self.variable(builder)?
+            elif character == '\\'
+                self.advance()
+                if self.at_end() then return Err(error_at("a quote opened here is never closed", opened, true))
+                val next = self.advance()
+
+                // Inside double quotes `\` escapes only what would otherwise mean something there.
+                if next == '"' || next == '\\' || next == '$' then
+                    builder.push_char(next)
+                elif next != '\n' then
+                    builder.push_char('\\')
+                    builder.push_char(next)
+            else
+                builder.push_char(self.advance())
+    end quoted
+
+    /** `$name` or `${name}`, the `$` not yet read. */
+    private variable(*self, builder: *WordBuilder) -> Result[unit, SyntaxError]
+        val at = self.position()
+
+        self.advance()
+
+        val character = self.peek()
+
+        if character == '{'
+            self.advance()
+
+            var name = str_builder()
+
+            loop
+                if self.at_end() then return Err(error_at("a '${' opened here is never closed", at, true))
+                val next = self.advance()
+                if next == '}' then break
+                name.push_char(next)
+
+            val text = name.finish()
+
+            if !is_name(text) then return Err(error_at(s"'${text}' is not a variable name", at))
+            builder.variable(text, at)
+            return Ok(())
+
+        if character == '@' then return Err(error_at("'$@' (spreading a list) is not supported yet", at))
+        if !is_name_start(character) || self.at_end() then
+            return Err(error_at("'$' must be followed by a variable name or '{'; write '\\$' for a dollar sign", at))
+
+        var name = str_builder()
+
+        while !self.at_end() && is_name_char(self.peek()) do name.push_char(self.advance())
+        builder.variable(name.finish(), at)
+        Ok(())
+    end variable
+end Lexer
+
+lexer(text: string) -> Lexer
+    var chars: Buf[char] = buf()
+
+    for character in text.chars do chars.push(character)
+    Lexer(chars, 0, 1, 1)

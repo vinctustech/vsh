@@ -1,0 +1,12 @@
+vsh: -c:1:1: 'status' is set by the shell and cannot be assigned
+vsh: -c:1:1: unset: 'status' is set by the shell
+vsh: -c:1:1: unset: 'nothing_here' is not set
+vsh: -c:1:1: unset takes the names of the variables to remove
+vsh: -c:1:1: cd takes at most one directory
+vsh: -c:1:1: pwd takes no arguments
+vsh: -c:1:1: exit takes at most one status
+vsh: -c:1:1: exit: 'x' is not a status from 0 to 255
+vsh: -c:1:1: '': command not found
+vsh: -c:1:9: undefined variable 'y'
+vsh: -c:1:25: cd: /nowhere: no such file or directory
+vsh: -c:1:13: cd: HOME is not set

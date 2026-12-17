@@ -1,0 +1,85 @@
+module src.syntax
+
+import sysl.buf.{Buf, buf}
+
+// The tree the parser builds. A script is a list of chains run in order; a chain is pipelines joined
+// by `&&` and `||`; a pipeline is commands joined by `|`.
+
+/** A place in the source, both counted from 1. The column counts characters, not bytes. */
+struct Position
+    line: int
+    column: int
+
+/** One piece of a word: text taken as it is, or a variable to be looked up when the word runs. */
+enum Part
+    Literal(text: string)
+    Variable(name: string, at: Position)
+
+/** A word, which always becomes exactly one argument. `bare` says that it was written with no quote,
+ * escape or variable, which is what a keyword such as `let` or the `=` after a name must be.
+ */
+struct Word
+    parts: Buf[Part]
+    bare: bool
+    at: Position
+
+    /** The word's text where it holds no variable, as every bare word does. */
+    literal(self) -> Option[string]
+        if self.parts.is_empty() then return Some("")
+        if self.parts.len() == 1 && self.parts[0] is Literal(text) then return Some(text)
+        None
+end Word
+
+enum RedirectKind
+    Input            // <
+    Output           // >
+    Append           // >>
+    ErrorOutput      // 2>
+    ErrorAppend      // 2>>
+    ErrorToOutput    // 2>&1
+
+struct Redirect
+    kind: RedirectKind
+    // The file; empty parts for `2>&1`, which names none.
+    target: Word
+    at: Position
+
+enum AssignKind
+    Let
+    Export
+
+enum Command
+    Simple(words: Buf[Word], redirects: Buf[Redirect], at: Position)
+    Assign(kind: AssignKind, name: string, value: Word, at: Position)
+
+    position(self) -> Position = self match
+        Simple(_, _, at) -> at
+        Assign(_, _, _, at) -> at
+end Command
+
+struct Pipeline
+    stages: Buf[Command]
+
+enum Connector
+    And
+    Or
+
+struct Link
+    connector: Connector
+    pipeline: Pipeline
+
+/** Pipelines joined by `&&` and `||`, which have equal precedence and group from the left. */
+struct Chain
+    first: Pipeline
+    rest: Buf[Link]
+
+struct Script
+    chains: Buf[Chain]
+
+/** What is wrong with a source text, and where. `incomplete` says that more input could still make it
+ * valid, which is what lets an interactive session ask for a continuation line.
+ */
+struct SyntaxError
+    message: string
+    at: Position
+    incomplete: bool

@@ -1,0 +1,5 @@
+vsh: stdin:2:1: expected a command, found '|'
+vsh: no-such-script.vsh: no such file or directory
+usage: vsh [file | -c text]
+usage: vsh [file | -c text]
+usage: vsh [file | -c text]

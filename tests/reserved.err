@@ -1,0 +1,26 @@
+vsh: -c:1:15: an unquoted '*' is a pattern, which vsh does not expand yet; quote it to pass it as it is
+vsh: -c:1:16: an unquoted '?' is a pattern, which vsh does not expand yet; quote it to pass it as it is
+vsh: -c:1:15: an unquoted '[' is a pattern, which vsh does not expand yet; quote it to pass it as it is
+vsh: -c:1:15: '~' at the start of a word is reserved for the home directory, which vsh does not expand yet; quote it or use $HOME
+vsh: -c:1:15: '(' is reserved for command substitution, which vsh does not have yet; quote it to pass it as it is
+vsh: -c:1:15: '{' is reserved for blocks, which vsh does not have yet; quote it to pass it as it is
+vsh: -c:1:15: '$@' (spreading a list) is not supported yet
+vsh: -c:1:17: '|>' (a value pipe) is not supported yet
+vsh: -c:1:9: '&' (running a job in the background) is not supported yet
+vsh: -c:1:1: 'if' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name
+vsh: -c:1:1: 'while' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name
+vsh: -c:1:1: 'for' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name
+vsh: -c:1:5: '<<' (a here-document) is not supported
+vsh: -c:1:10: '>&' is not supported; the one stream duplication is '2>&1'
+vsh: -c:1:8: '$' must be followed by a variable name or '{'; write '\$' for a dollar sign
+vsh: -c:1:8: a '${' opened here is never closed
+vsh: -c:1:8: '1a' is not a variable name
+vsh: -c:1:1: 'let' takes 'name = value'
+vsh: -c:1:1: 'let' takes 'name = value'
+vsh: -c:1:19: 'let' cannot be a stage of a pipeline
+vsh: -c:1:11: 'let' takes no redirect
+vsh: -c:1:1: a redirect needs a command
+vsh: -c:1:11: expected a command, found ';'
+vsh: -c:1:1: expected a command, found '|'
+vsh: -c:1:12: expected a command after '&&'
+vsh: -c:1:1: if: command not found

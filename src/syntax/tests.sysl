@@ -1,0 +1,175 @@
+module src.syntax
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+// The parser's answers, rendered as text: each word in brackets with its variables as `${name}`,
+// stages joined by ` | `, links by their operator and chains by `; `.
+
+private render_word(w: Word) -> string
+    var out = str_builder()
+
+    out.push("[")
+    for part in w.parts
+        part match
+            Literal(text) -> out.push(text)
+            Variable(name, _) -> out.push(s"$${${name}}")
+    out.push("]")
+    out.finish()
+
+private render_redirect(r: Redirect) -> string = r.kind match
+    RedirectKind.Input -> s"<${render_word(r.target)}"
+    RedirectKind.Output -> s">${render_word(r.target)}"
+    RedirectKind.Append -> s">>${render_word(r.target)}"
+    RedirectKind.ErrorOutput -> s"2>${render_word(r.target)}"
+    RedirectKind.ErrorAppend -> s"2>>${render_word(r.target)}"
+    RedirectKind.ErrorToOutput -> "2>&1"
+
+private render_command(c: Command) -> string = c match
+    Simple(words, redirects, _) ->
+        var pieces: Buf[string] = buf()
+
+        for w in words do pieces.push(render_word(w))
+        for r in redirects do pieces.push(render_redirect(r))
+        pieces.join(" ")
+    Assign(kind, name, value, _) ->
+        s"${if kind == AssignKind.Let then "let" else "export"} ${name}=${render_word(value)}"
+
+private render_pipeline(p: Pipeline) -> string
+    var pieces: Buf[string] = buf()
+
+    for c in p.stages do pieces.push(render_command(c))
+    pieces.join(" | ")
+
+private rendered(text: string) -> string
+    parse(text) match
+        Ok(script) ->
+            var chains: Buf[string] = buf()
+
+            for chain in script.chains
+                var out = render_pipeline(chain.first)
+
+                for link in chain.rest
+                    val operator = if link.connector == Connector.And then " && " else " || "
+
+                    out = out + operator + render_pipeline(link.pipeline)
+                chains.push(out)
+            chains.join("; ")
+        Err(e) -> s"error ${e.at.line}:${e.at.column}: ${e.message}${if e.incomplete then " (incomplete)" else ""}"
+
+@test
+words_are_separated_by_blanks()
+    assert_eq(rendered("ls  -l\t/tmp"), "[ls] [-l] [/tmp]")
+
+@test
+a_comment_runs_to_the_end_of_the_line()
+    assert_eq(rendered("echo a # b c\necho d#e"), "[echo] [a]; [echo] [d#e]")
+
+@test
+an_empty_quote_is_one_empty_word()
+    assert_eq(rendered("printf '%s|' '' \"\""), "[printf] [%s|] [] []")
+
+@test
+single_quotes_take_everything_literally()
+    assert_eq(rendered("echo 'a $x \\ \"b\"'"), "[echo] [a $x \\ \"b\"]")
+
+@test
+double_quotes_interpolate()
+    assert_eq(rendered("echo \"home is $HOME, ${x}y\""), "[echo] [home is ${HOME}, ${x}y]")
+
+@test
+double_quotes_escape_only_what_means_something_there()
+    assert_eq(rendered("echo \"\\$ \\\" \\\\ \\n\""), "[echo] [$ \" \\ \\n]")
+
+@test
+pieces_of_a_word_join()
+    assert_eq(rendered("echo a'b'\"c\"$d\\ e"), "[echo] [abc${d} e]")
+
+@test
+a_backslash_newline_continues_the_line()
+    assert_eq(rendered("echo a \\\n  b"), "[echo] [a] [b]")
+
+@test
+redirects_keep_their_order()
+    assert_eq(rendered("cmd < in > out 2> err >> more 2>> log 2>&1"),
+              "[cmd] <[in] >[out] 2>[err] >>[more] 2>>[log] 2>&1")
+
+@test
+two_is_a_redirect_only_at_the_start_of_a_word()
+    assert_eq(rendered("echo a2>f 2"), "[echo] [a2] [2] >[f]")
+
+@test
+and_and_or_group_from_the_left()
+    assert_eq(rendered("a && b || c | d; e"), "[a] && [b] || [c] | [d]; [e]")
+
+@test
+an_operator_may_end_a_line()
+    assert_eq(rendered("a |\n b &&\n\n c"), "[a] | [b] && [c]")
+
+@test
+let_and_export_are_assignments()
+    assert_eq(rendered("let x = \"a b\"; export PATH = $x"), "let x=[a b]; export PATH=[${x}]")
+
+@test
+a_quoted_let_is_a_command()
+    assert_eq(rendered("'let' x = 1"), "[let] [x] [=] [1]")
+
+@test
+let_needs_name_equals_value()
+    assert_eq(rendered("let x=1"), "error 1:1: 'let' takes 'name = value'")
+    assert_eq(rendered("let 1x = 1"), "error 1:5: 'let' takes 'name = value', and the name is letters, digits and '_', not starting with a digit")
+    assert_eq(rendered("let x = a b"), "error 1:1: 'let' takes 'name = value'")
+
+@test
+an_assignment_is_not_a_pipeline_stage()
+    assert_eq(rendered("echo | let x = 1"), "error 1:8: 'let' cannot be a stage of a pipeline")
+
+@test
+an_unclosed_quote_is_incomplete()
+    assert_eq(rendered("echo 'a\nb"), "error 1:6: a quote opened here is never closed (incomplete)")
+    assert_eq(rendered("echo \"a"), "error 1:6: a quote opened here is never closed (incomplete)")
+
+@test
+a_trailing_operator_is_incomplete()
+    assert_eq(rendered("a |"), "error 1:4: expected a command after '|' (incomplete)")
+    assert_eq(rendered("a &&\n"), "error 2:1: expected a command after '&&' (incomplete)")
+
+@test
+a_misplaced_operator_is_an_error()
+    assert_eq(rendered("; a"), "error 1:1: expected a command, found ';'")
+    assert_eq(rendered("a ;; b"), "error 1:4: expected a command, found ';'")
+    assert_eq(rendered("a > | b"), "error 1:5: expected a file name after '>', found '|'")
+    assert_eq(rendered("> f"), "error 1:1: a redirect needs a command")
+
+@test
+later_syntax_is_refused()
+    assert_eq(rendered("echo *.txt"), "error 1:6: an unquoted '*' is a pattern, which vsh does not expand yet; quote it to pass it as it is")
+    assert_eq(rendered("echo a?"), "error 1:7: an unquoted '?' is a pattern, which vsh does not expand yet; quote it to pass it as it is")
+    assert_eq(rendered("echo ~/x"), "error 1:6: '~' at the start of a word is reserved for the home directory, which vsh does not expand yet; quote it or use $HOME")
+    assert_eq(rendered("echo (pwd)"), "error 1:6: '(' is reserved for command substitution, which vsh does not have yet; quote it to pass it as it is")
+    assert_eq(rendered("echo $@xs"), "error 1:6: '$@' (spreading a list) is not supported yet")
+    assert_eq(rendered("ls |> where"), "error 1:4: '|>' (a value pipe) is not supported yet")
+    assert_eq(rendered("sleep 1 &"), "error 1:9: '&' (running a job in the background) is not supported yet")
+    assert_eq(rendered("if true"), "error 1:1: 'if' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name")
+
+@test
+quoted_specials_are_text()
+    assert_eq(rendered("echo '*' \"?\" \\[ '~' '(' \\{"), "[echo] [*] [?] [[] [~] [(] [{]")
+
+@test
+a_lone_dollar_is_an_error()
+    assert_eq(rendered("echo $ x"), "error 1:6: '$' must be followed by a variable name or '{'; write '\\$' for a dollar sign")
+    assert_eq(rendered("echo ${1x}"), "error 1:6: '1x' is not a variable name")
+
+@test
+positions_count_lines_and_characters()
+    assert_eq(rendered("echo ok\n  é é $"), "error 2:7: '$' must be followed by a variable name or '{'; write '\\$' for a dollar sign")
+
+@test
+is_name_accepts_identifiers()
+    assert(is_name("a_1"))
+    assert(is_name("_"))
+    assert(!is_name("1a"))
+    assert(!is_name(""))
+    assert(!is_name("a-b"))

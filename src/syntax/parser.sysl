@@ -1,0 +1,167 @@
+module src.syntax
+
+import sysl.buf.{Buf, buf}
+
+// The words a later milestone makes keywords. A command may not be named by one now, so that a script
+// written today means the same thing once they are.
+private val reserved = ["if", "else", "while", "for", "return", "try"]
+
+struct Parser
+    lexer: Lexer
+    current: Token
+
+    advance(*self) -> Result[unit, SyntaxError]
+        self.current = self.lexer.next_token()?
+        Ok(())
+
+    skip_newlines(*self) -> Result[unit, SyntaxError]
+        while self.current.kind == Newline do self.advance()?
+        Ok(())
+
+    /** The refusal of the current token where `wanted` was expected. Running out of input where an
+     * operator still needs its right-hand side is incomplete rather than wrong.
+     */
+    unexpected(self, wanted: string) -> SyntaxError =
+        error_at(s"expected ${wanted}, found ${describe(self.current.kind)}", self.current.at,
+                 self.current.kind == End)
+
+    script(*self) -> Result[Script, SyntaxError]
+        var chains: Buf[Chain] = buf()
+
+        loop
+            self.skip_newlines()?
+            if self.current.kind == End then break
+
+            chains.push(self.chain()?)
+
+            self.current.kind match
+                Semicolon -> self.advance()?
+                Newline -> self.advance()?
+                End -> ()
+                else return Err(self.unexpected("';' or a newline"))
+
+        Ok(Script(chains))
+    end script
+
+    chain(*self) -> Result[Chain, SyntaxError]
+        val first = self.pipeline()?
+        var rest: Buf[Link] = buf()
+
+        loop
+            val connector = self.current.kind match
+                AndAnd -> Connector.And
+                OrOr -> Connector.Or
+                else break
+
+            val operator = describe(self.current.kind)
+
+            self.advance()?
+            self.skip_newlines()?
+            if self.current.kind == End then
+                return Err(error_at(s"expected a command after ${operator}", self.current.at, true))
+            rest.push(Link(connector, self.pipeline()?))
+
+        Ok(Chain(first, rest))
+    end chain
+
+    pipeline(*self) -> Result[Pipeline, SyntaxError]
+        var stages: Buf[Command] = buf()
+
+        stages.push(self.command()?)
+        while self.current.kind == Pipe
+            self.advance()?
+            self.skip_newlines()?
+            if self.current.kind == End then
+                return Err(error_at("expected a command after '|'", self.current.at, true))
+            stages.push(self.command()?)
+
+        if stages.len() > 1
+            for stage in stages
+                if stage is Assign(kind, _, _, at) then
+                    val name = if kind == AssignKind.Let then "let" else "export"
+                    return Err(error_at(s"'${name}' cannot be a stage of a pipeline", at))
+
+        Ok(Pipeline(stages))
+    end pipeline
+
+    command(*self) -> Result[Command, SyntaxError]
+        val at = self.current.at
+        var words: Buf[Word] = buf()
+        var redirects: Buf[Redirect] = buf()
+
+        loop
+            val kind = self.current.kind match
+                WordToken ->
+                    words.push(self.current.word)
+                    self.advance()?
+                    continue
+                Less -> RedirectKind.Input
+                Greater -> RedirectKind.Output
+                GreaterGreater -> RedirectKind.Append
+                ErrorGreater -> RedirectKind.ErrorOutput
+                ErrorGreaterGreater -> RedirectKind.ErrorAppend
+                ErrorToOutput -> RedirectKind.ErrorToOutput
+                else break
+
+            val where = self.current.at
+            val operator = describe(self.current.kind)
+
+            self.advance()?
+            if kind == RedirectKind.ErrorToOutput then
+                redirects.push(Redirect(kind, Word(buf(), false, where), where))
+            else
+                if self.current.kind != WordToken then
+                    return Err(error_at(s"expected a file name after ${operator}, found ${describe(self.current.kind)}", self.current.at))
+                redirects.push(Redirect(kind, self.current.word, where))
+                self.advance()?
+
+        if words.is_empty()
+            if !redirects.is_empty() then return Err(error_at("a redirect needs a command", at))
+            return Err(self.unexpected("a command"))
+
+        val first = words[0]
+
+        if first.bare
+            val name = first.literal().unwrap_or("")
+
+            for word in reserved
+                if name == word then
+                    return Err(error_at(s"'${name}' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name", at))
+
+            if name == "let" || name == "export" then return assignment(name, words, redirects, at)
+
+        Ok(Simple(words, redirects, at))
+    end command
+end Parser
+
+/** `let name = value` or `export NAME = value`, whose words are already read. */
+private assignment(keyword: string, words: Buf[Word], redirects: Buf[Redirect], at: Position) -> Result[Command, SyntaxError]
+    val form = s"'${keyword}' takes 'name = value'"
+
+    if !redirects.is_empty() then return Err(error_at(s"'${keyword}' takes no redirect", redirects[0].at))
+    if words.len() != 4 then return Err(error_at(form, at))
+
+    val name = words[1]
+    val equals = words[2]
+
+    if !name.bare || !is_name(name.literal().unwrap_or("")) then
+        return Err(error_at(s"${form}, and the name is letters, digits and '_', not starting with a digit", name.at))
+    if !equals.bare || equals.literal().unwrap_or("") != "=" then return Err(error_at(form, equals.at))
+
+    val kind = if keyword == "let" then AssignKind.Let else AssignKind.Export
+
+    Ok(Assign(kind, name.literal().unwrap_or(""), words[3], at))
+end assignment
+
+/** The script `text`, or the first thing wrong with it. */
+parse(text: string) -> Result[Script, SyntaxError]
+    var scanner = lexer(text)
+
+    for character in text.chars
+        if character == '\u{0}' then return Err(error_at("the input holds a NUL character", Position(1, 1)))
+
+    val first = scanner.next_token()?
+    var parser = Parser(scanner, first)
+
+    parser.script()
+end parse
