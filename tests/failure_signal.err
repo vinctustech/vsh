@@ -1,0 +1,1 @@
+vsh: failure_signal.vsh:2:1: sh -c 'kill -15 $$': was killed by signal 15

@@ -1,0 +1,1 @@
+vsh: failure_loop.vsh:4:5: test $x = b: exited with status 1

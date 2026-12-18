@@ -7,7 +7,8 @@ import sysl.text.str_builder
 // The parser's answers, rendered as text: each word in brackets with its variables as `${name}`,
 // its wildcards and `~` in angle brackets, a substitution as its script in parentheses, a spread as
 // `$@{name}` or `$@(script)` and a list as `@[words]`; stages joined by ` | `, links by their
-// operator and chains by `; `.
+// operator and chains by `; `. A control-flow command is written as vsh writes it, each body as
+// `{ script }`.
 
 private render_word(w: Word) -> string
     var out = str_builder()
@@ -47,6 +48,49 @@ private render_command(c: Command) -> string = c match
         pieces.join(" ")
     Assign(kind, name, value, _) ->
         s"${if kind == AssignKind.Let then "let" else "export"} ${name}=${render_word(value)}"
+    Block(body, _) -> render_body(body)
+    If(branches, otherwise, _) ->
+        var pieces: Buf[string] = buf()
+
+        for branch in branches
+            pieces.push(s"if ${render_chain(branch.condition)} ${render_body(branch.body)}")
+
+        val chain = pieces.join(" else ")
+
+        otherwise match
+            Some(body) -> s"${chain} else ${render_body(body)}"
+            None -> chain
+    While(condition, body, _) -> s"while ${render_chain(condition)} ${render_body(body)}"
+    For(name, words, body, _) ->
+        var pieces: Buf[string] = buf()
+
+        pieces.push("for")
+        pieces.push(name)
+        pieces.push("in")
+        for w in words do pieces.push(render_word(w))
+        pieces.push(render_body(body))
+        pieces.join(" ")
+    Function(definition) ->
+        var pieces: Buf[string] = buf()
+
+        pieces.push("fn")
+        pieces.push(definition.name)
+        for parameter in definition.parameters do pieces.push(parameter)
+        definition.rest match
+            Some(rest) -> pieces.push(s"@${rest}")
+            None -> ()
+        pieces.push(render_body(definition.body))
+        pieces.join(" ")
+    Try(body, handler, _) -> handler match
+        Some(caught) -> s"try ${render_body(body)} catch ${render_body(caught)}"
+        None -> s"try ${render_body(body)}"
+    Return(value, _) -> value match
+        Some(w) -> s"return ${render_word(w)}"
+        None -> "return"
+    Break(_) -> "break"
+    Continue(_) -> "continue"
+
+private render_body(script: Script) -> string = s"{ ${render_script(script)} }"
 
 private render_pipeline(p: Pipeline) -> string
     var pieces: Buf[string] = buf()
@@ -54,17 +98,19 @@ private render_pipeline(p: Pipeline) -> string
     for c in p.stages do pieces.push(render_command(c))
     pieces.join(" | ")
 
+private render_chain(chain: Chain) -> string
+    var out = render_pipeline(chain.first)
+
+    for link in chain.rest
+        val operator = if link.connector == Connector.And then " && " else " || "
+
+        out = out + operator + render_pipeline(link.pipeline)
+    if chain.background then s"${out} &" else out
+
 private render_script(script: Script) -> string
     var chains: Buf[string] = buf()
 
-    for chain in script.chains
-        var out = render_pipeline(chain.first)
-
-        for link in chain.rest
-            val operator = if link.connector == Connector.And then " && " else " || "
-
-            out = out + operator + render_pipeline(link.pipeline)
-        chains.push(if chain.background then s"${out} &" else out)
+    for chain in script.chains do chains.push(render_chain(chain))
     chains.join("; ")
 
 private rendered(text: string) -> string
@@ -159,11 +205,10 @@ a_misplaced_operator_is_an_error()
 @test
 later_syntax_is_refused()
     assert_eq(rendered("echo {a}"),
-              "error 1:6: '{' is reserved for blocks, which vsh does not have yet; quote it to " +
-              "pass it as it is")
+              "error 1:6: '{' opens a block, so it is a word of its own; quote it to pass it as " +
+              "it is")
     assert_eq(rendered("ls |> where"), "error 1:4: '|>' (a value pipe) is not supported yet")
     assert_eq(rendered("sleep 1 &> f"), "error 1:9: '&>' is not supported; write '> file 2>&1'")
-    assert_eq(rendered("if true"), "error 1:1: 'if' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name")
 
 @test
 an_ampersand_runs_a_pipeline_in_the_background()
@@ -285,3 +330,144 @@ is_name_accepts_identifiers()
     assert(!is_name("1a"))
     assert(!is_name(""))
     assert(!is_name("a-b"))
+
+@test
+a_block_is_a_script_in_braces()
+    assert_eq(rendered("{ a; b\n c & }"), "{ [a]; [b]; [c] & }")
+    assert_eq(rendered("{\n  a # }\n}"), "{ [a] }")
+    assert_eq(rendered("{ }"), "{  }")
+    assert_eq(rendered("a || { b; c }"), "[a] || { [b]; [c] }")
+    assert_eq(rendered("{ { a } }"), "{ { [a] } }")
+    assert_eq(rendered("echo '{' \\} \"{a}\""), "[echo] [{] [}] [{a}]")
+
+@test
+a_brace_is_a_word_of_its_own()
+    assert_eq(rendered("{a }"), "error 1:1: '{' opens a block, so it is a word of its own; " +
+                                "quote it to pass it as it is")
+    assert_eq(rendered("{ a}"), "error 1:4: '}' closes a block, so it is a word of its own; " +
+                                "quote it to pass it as it is")
+    assert_eq(rendered("echo {"), "error 1:6: expected ';', '&' or a newline, found '{'")
+    assert_eq(rendered("}"), "error 1:1: a '}' with no '{' before it")
+    assert_eq(rendered("{ a"), "error 1:1: a '{' opened here is never closed (incomplete)")
+    assert_eq(rendered("{ a\n"), "error 1:1: a '{' opened here is never closed (incomplete)")
+    assert_eq(rendered("(a })"), "error 1:4: a '}' with no '{' before it")
+    assert_eq(rendered("{ a ) }"), "error 1:5: expected '}', found ')'")
+    assert_eq(rendered("echo ({ a })"), "[echo] [({ [a] })]")
+
+@test
+if_has_branches_and_an_else()
+    assert_eq(rendered("if a | b && c { d }"), "if [a] | [b] && [c] { [d] }")
+    assert_eq(rendered("if a { b } else { c }"), "if [a] { [b] } else { [c] }")
+    assert_eq(rendered("if a { b } else if c { d } else if e { f } else { g }"),
+              "if [a] { [b] } else if [c] { [d] } else if [e] { [f] } else { [g] }")
+    assert_eq(rendered("if a {\n  b\n} else {\n  c\n}\nd"),
+              "if [a] { [b] } else { [c] }; [d]")
+    assert_eq(rendered("if a\n{ b }"), "if [a] { [b] }")
+    assert_eq(rendered("if a { b } && c"), "if [a] { [b] } && [c]")
+    assert_eq(rendered("echo if else"), "[echo] [if] [else]")
+    assert_eq(rendered("'if' a"), "[if] [a]")
+
+@test
+an_if_must_be_whole()
+    assert_eq(rendered("if a { b }\nelse { c }"),
+              "error 2:1: 'else' continues an 'if', after its '}' on the same line")
+    assert_eq(rendered("if { b }"), "error 1:4: 'if' needs a condition before its '{'")
+    assert_eq(rendered("if"),
+              "error 1:3: expected the condition of 'if', found the end of the input (incomplete)")
+    assert_eq(rendered("if a"),
+              "error 1:5: expected '{' to open the body of 'if', found the end of the input " +
+              "(incomplete)")
+    assert_eq(rendered("if a; b { }"),
+              "error 1:5: expected '{' to open the body of 'if', found ';'")
+    assert_eq(rendered("if a { b } else"),
+              "error 1:16: expected '{' to open the body of 'else', found the end of the input " +
+              "(incomplete)")
+    assert_eq(rendered("if a { b } > f"),
+              "error 1:12: 'if' takes no redirect; redirect the commands in it, or call a " +
+              "function with the redirect")
+    assert_eq(rendered("if a { b } | c"), "error 1:1: 'if' cannot be a stage of a pipeline")
+    assert_eq(rendered("if a { b } &"), "error 1:1: 'if' cannot run in the background")
+
+@test
+loops_take_a_condition_or_words()
+    assert_eq(rendered("while a { b; break; continue }"),
+              "while [a] { [b]; break; continue }")
+    assert_eq(rendered("for x in a *.c $@ys (z) { b $x }"),
+              "for x in [a] [<*>.c] [$@{ys}] [([z])] { [b] [${x}] }")
+    assert_eq(rendered("for x in { }"), "for x in {  }")
+    assert_eq(rendered("for x in a {\n  for y in b { break }\n  continue\n}"),
+              "for x in [a] { for y in [b] { break }; continue }")
+    assert_eq(rendered("while a { b } | c"), "error 1:1: 'while' cannot be a stage of a pipeline")
+
+@test
+a_for_needs_a_name_and_in()
+    val form = "'for' takes a variable's name, then 'in' and the words"
+
+    assert_eq(rendered("for 1 in a { }"), s"error 1:5: ${form}")
+    assert_eq(rendered("for x a { }"), s"error 1:7: ${form}")
+    assert_eq(rendered("for status in a { }"),
+              "error 1:5: 'status' is set by the shell, so it cannot be assigned")
+    assert_eq(rendered("for x in @[a] { }"),
+              "error 1:10: a list '@[...]' is only the value of 'let'; spread a list with '$@name'")
+    assert_eq(rendered("for x in a"),
+              "error 1:11: expected '{' to open the body of 'for', found the end of the input " +
+              "(incomplete)")
+    assert_eq(rendered("for"),
+              "error 1:4: expected a variable's name, found the end of the input (incomplete)")
+
+@test
+break_continue_and_return_are_only_where_they_leave_something()
+    assert_eq(rendered("break"), "error 1:1: 'break' is only inside a loop")
+    assert_eq(rendered("if a { continue }"), "error 1:8: 'continue' is only inside a loop")
+    assert_eq(rendered("return"), "error 1:1: 'return' is only inside a function")
+    assert_eq(rendered("while a { fn f { break } }"), "error 1:18: 'break' is only inside a loop")
+    assert_eq(rendered("while a { echo (break) }"), "error 1:17: 'break' is only inside a loop")
+    assert_eq(rendered("fn f { echo (return) }"), "error 1:14: 'return' is only inside a function")
+    assert_eq(rendered("while a { break 2 }"), "error 1:17: 'break' takes no arguments")
+    assert_eq(rendered("fn f { return 1 2 }"), "error 1:17: 'return' takes at most one status")
+    assert_eq(rendered("fn f { return > x }"), "error 1:15: 'return' takes no redirect")
+    assert_eq(rendered("while a { break | c }"),
+              "error 1:11: 'break' cannot be a stage of a pipeline")
+    assert_eq(rendered("fn f { a || return $s; while b { return } }"),
+              "fn f { [a] || return [${s}]; while [b] { return } }")
+
+@test
+a_function_has_a_name_parameters_and_a_body()
+    assert_eq(rendered("fn f { a }"), "fn f { [a] }")
+    assert_eq(rendered("fn git-up a b @rest {\n  c $a\n}"),
+              "fn git-up a b @rest { [c] [${a}] }")
+    assert_eq(rendered("fn f @all { }"), "fn f @all {  }")
+
+@test
+a_function_definition_is_checked()
+    val parameter = "a parameter is a variable's name, or '@name' for the rest of the arguments"
+
+    assert_eq(rendered("fn { }"), "error 1:4: 'fn' takes the function's name as a plain word")
+    assert_eq(rendered("fn 'f' { }"), "error 1:4: 'fn' takes the function's name as a plain word")
+    assert_eq(rendered("fn 1f { }"), "error 1:4: '1f' cannot name a function: a name is letters, " +
+                                     "digits, '_' and '-', starting with a letter or '_'")
+    assert_eq(rendered("fn while { }"), "error 1:4: 'while' is a keyword, so it cannot name a " +
+                                        "function")
+    assert_eq(rendered("fn let { }"), "error 1:4: 'let' is a keyword, so it cannot name a function")
+    assert_eq(rendered("fn f a-b { }"), s"error 1:6: ${parameter}")
+    assert_eq(rendered("fn f \"a\" { }"), s"error 1:6: ${parameter}")
+    assert_eq(rendered("fn f a a { }"), "error 1:8: 'a' names two parameters")
+    assert_eq(rendered("fn f @a b { }"),
+              "error 1:9: '@rest' takes the remaining arguments, so it is the last parameter")
+    assert_eq(rendered("fn f status { }"),
+              "error 1:6: 'status' is set by the shell, so it cannot be assigned")
+    assert_eq(rendered("fn f"), "error 1:5: expected '{' to open the body of 'fn', found the end " +
+                                "of the input (incomplete)")
+    assert_eq(rendered("fn f { a } &"), "error 1:1: 'fn' cannot run in the background")
+
+@test
+try_has_an_optional_catch()
+    assert_eq(rendered("try { a } catch { b $error }"), "try { [a] } catch { [b] [${error}] }")
+    assert_eq(rendered("try { a }; b"), "try { [a] }; [b]")
+    assert_eq(rendered("try {\n  a\n} catch {\n  b\n}"), "try { [a] } catch { [b] }")
+    assert_eq(rendered("try { a }\ncatch { b }"),
+              "error 2:1: 'catch' continues a 'try', after its '}' on the same line")
+    assert_eq(rendered("try a"), "error 1:5: expected '{' to open the body of 'try', found a word")
+    assert_eq(rendered("try { a } catch"),
+              "error 1:16: expected '{' to open the body of 'catch', found the end of the input " +
+              "(incomplete)")

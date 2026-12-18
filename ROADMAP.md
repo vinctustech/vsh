@@ -49,6 +49,17 @@ cd ~/notes                       # ~ alone or before / at the start of a word: $
 echo (date +%s) "in (pwd)"       # command substitution: one argument, less one trailing newline
 let xs = @[a 'b c' *.c]          # a list, the value of let; a pattern or a spread is one too
 cmd $@xs $@(ls)                  # spreading a list, or a command's output one line per argument
+{ cmd1; cmd2 }                   # a block; braces are words of their own
+if test -d $d { cd $d } else if test -f $d { cat $d } else { echo none }
+while cond { cmd; break; continue }   # a loop while cond's status is 0
+for f in *.c $@xs { cc -c $f }   # f set to each argument the words expand to
+fn greet who @rest {             # a function: parameters, and a last @rest list
+    let n = 1                    # parameters and let are the call's own
+    return 0                     # its status; else its last command's
+}
+greet world > out                # called like a command; its redirects cover all it runs
+try { cmd } catch { echo $error $status }   # a failure or error inside try runs catch
+vsh script.vsh a b               # $@args is the list of the script's arguments
 ```
 
 ### Decisions made in milestone 0
@@ -58,7 +69,8 @@ cmd $@xs $@(ls)                  # spreading a list, or a command's output one l
   redirect whose file cannot be opened and a misused builtin are errors too (status 1, or 2 for a
   usage error). An error stops a script, even inside `&&` or `||`; interactively it abandons the rest
   of the line. A program that runs and exits non-zero does not stop a script: how a script handles a
-  failing program is decided with `try` in milestone 2.
+  failing program is decided with `try` in milestone 2. (Milestone 2 makes an unhandled failure
+  stop a script; see below.)
 - **Syntax errors** report `line:column`. A script is parsed whole before anything runs, so a syntax
   error anywhere runs nothing and exits with status 2. Interactively the error is shown and the
   session goes on; an unfinished line (an open quote, a trailing `|`, `&&` or `||`) is continued on
@@ -78,9 +90,11 @@ cmd $@xs $@(ls)                  # spreading a list, or a command's output one l
   meaning (milestone 3 gave one to the pattern characters, `~`, `(`, `)` and `$@`):
   an unquoted `*`, `?` or `[`; `~` at the start of a word; `(`, `)`, `{` and `}`; `&`
   (until milestone 1); `|>`; `$@`; `<<`; `>&` other than `2>&1`; and `if`, `else`, `while`, `for`,
-  `return` and `try` as a command name. Quoted, each is ordinary text.
+  `return` and `try` as a command name. Quoted, each is ordinary text. (Milestone 2 gave a meaning
+  to `{`, `}` and the keywords.)
 - **Standard input as a script** is read to its end before anything runs, so a program the script
-  starts does not read the rest of the script. A script takes no arguments yet.
+  starts does not read the rest of the script. A script takes no arguments yet (milestone 2 adds
+  `$@args`).
 - **Ctrl-C.** While a line is edited the terminal is in raw mode and Ctrl-C abandons the line. While a
   program runs, the shell and the program share the terminal's process group, so Ctrl-C signals both:
   the shell watches `SIGINT` and `SIGQUIT` (`sysl.signal.watch`) and so survives, and the program,
@@ -209,6 +223,102 @@ cmd $@xs $@(ls)                  # spreading a list, or a command's output one l
 - **The environment holds only strings.** `export` of a list, or `let` of a list to an exported
   name, is an error; `export X = @[...]` and `export X = $@xs` are syntax errors.
 
+### Decisions made in milestone 2
+
+- **Blocks.** `{` and `}` are words of their own: each is a token where a blank, a newline, an
+  operator or the end of the input follows it. Written inside a word, either is a syntax error
+  (`printf {a}`); quoted, each is text. A block holds a script: newlines, `;`, `&`, comments and
+  nested blocks. `{ ... }` where a command is expected is a block of its own, which groups commands
+  in the shell's process with no scope of its own (`test -f x || { echo missing; exit 1 }`). A block
+  not closed by the end of the input is incomplete, so at a terminal it continues on the next line
+  after `> `, as an open `(` or `@[` does.
+- **Keywords** are `if`, `else`, `while`, `for`, `fn`, `return`, `break`, `continue`, `try` and
+  `catch`, each only as a bare word where a command is expected: `echo if` passes `if`, and `'if'`
+  runs a program named `if`. `in` is a keyword only after `for name`. `else` and `catch` cannot
+  begin a command. `fn` was not reserved before, so a program named `fn` now needs quoting.
+- **`{` ends a condition**, and the `{` of `if`, `while`, `for` and `fn` may be on the same line or
+  a later one, since nothing else can follow there. A condition is a chain (pipelines, `&&`, `||`)
+  and cannot begin with `{`, which always opens the body (`if { true }` is an error).
+- **`else` and `catch` go on the line of the `}` before them** (`} else {`, `} catch {`). At a
+  prompt a line that ends with an `if`'s `}` is complete and runs at once, so an `else` on the next
+  line could not belong to it; one rule for scripts and prompts is clearer than two. An `else` or
+  `catch` that begins a line is a syntax error that says where it goes.
+- **A control-flow command is a command of its own.** It may be part of a chain
+  (`a && if b { c }`, `cond || return 1`), but not a stage of a pipeline nor run with `&`, since vsh
+  never forks: both are syntax errors. It takes no redirect (a syntax error that suggests a
+  function, whose call does take them), and neither do `return`, `break` and `continue`.
+- **Statuses.** An `if` that runs no body leaves 0, and one that runs a body leaves the body's. A
+  loop that ends leaves 0. A block leaves its last command's status; an empty one leaves `$status`
+  as it was. A function definition leaves 0.
+- **`for name in words { }`** expands the words as a command's arguments are, so a pattern gives its
+  paths, `$@xs` its elements and `$@(cmd)` its lines. No elements run the body no times, which is no
+  error; a pattern that matches nothing is an error, as anywhere. A list literal `@[...]` is not one
+  of the words. The variable is set as `let` sets one (so inside a function it is the call's own),
+  keeps its last value afterwards, and cannot be `status`.
+- **`break` and `continue`** act on the innermost loop and take no arguments. **`return [n]`**
+  leaves the function; with no status it leaves `$status` as it is, and a status is a word that
+  comes to an integer from 0 to 255 or it is an error (status 2). Each is a syntax error where it
+  has nothing to leave, which is decided where it is written: a function body starts outside any
+  loop, and a command substitution outside any loop or function, since it runs apart from what
+  surrounds it.
+- **Functions.** `fn name params... { body }` defines a function when it runs, replacing one of the
+  same name; one table holds them all, wherever they were defined. A name is letters, digits, `_`
+  and `-`, starting with a letter or `_`. A parameter is a variable name, and a last `@rest` takes
+  the remaining arguments as a list, which may be empty. Without `@rest` a call gives exactly as
+  many arguments as there are parameters, and with it at least that many; a wrong number is an
+  error, status 2 (`greet takes 1 argument, not 2`).
+- **Function names.** A function is looked up after the builtins and before `PATH`, so it hides a
+  program of its name, which is still run by its path (`/bin/ls`). A builtin cannot be replaced:
+  `fn cd { }` is an error when it runs (status 2).
+- **Function scope.** Each call has variables of its own: its parameters, and what `let` and `for`
+  set inside it. `$name` reads the call's variable, or else the shell's, never a caller's. A
+  function cannot assign a variable outside itself except with `export`, which always sets (and
+  exports) the shell's variable; `export` of a name the call has as its own is an error. `unset`
+  removes the variable `$name` would read. A call's own variables are never exported. `cd` changes
+  the shell's directory, as anywhere.
+- **Calls.** A function runs in the shell's own process. Its status is its last command's, or the
+  one `return` gave. Calls nest at most 1000 deep, so endless recursion is an error (status 1)
+  rather than a crash. A function cannot be a stage of a pipeline or run with `&` (status 2, as for
+  a builtin); inside a command substitution it runs like any command and its output is captured.
+- **A call's redirects** apply to everything it runs: while it runs they are where each command in
+  it reads and writes when it has no redirect of its own, and a command substitution inside it is
+  still captured. The shell's own messages still go to its standard error.
+- **Failures.** A command that runs and leaves a status other than 0 is a failure: a program, a
+  pipeline (by its last stage), `fg` or `wait`, or a function call. In a script an unhandled failure
+  stops the script with that status and the message `vsh: file:line:column: text: exited with
+  status n` (or `was killed by signal n`, or for a function `returned status n`), the text being the
+  pipeline as it was written. A failure is handled, leaving only its status, where it is in the
+  condition of an `if` or a `while`, anywhere in a chain but its last pipeline (`a && b`,
+  `a || b`), or inside `try`. A failure inside a block, a loop body or a function ends each of them
+  on its way out, and is handled, or stops the script, where the outermost is: so `if check { }`,
+  for a function `check` whose test fails inside it, is simply false. An assignment is never a
+  failure.
+- **Command substitutions** keep a failure inside them: it ends the substitution's script, as it
+  would a script, and is only its status, so `(printf a; false; printf b)` is `a` with `$status` 1,
+  and the command around it runs. This keeps milestone 3's rule that a substitution's status stops
+  nothing. An error in a substitution still stops the script.
+- **Interactively** an unhandled failure abandons the rest of the line, as an error does, but prints
+  nothing: the status is in the next prompt. An error is still reported.
+- **`try { } catch { }`.** An error or an unhandled failure inside `try` ends its body and runs
+  `catch`, where `$error` holds the message (without the `vsh: file:line:column:` before it) and
+  `$status` the status. `$error` is an ordinary variable, set as `let` sets one, so it is local in a
+  function. `catch` is optional: `try { cmd }` swallows a failure and leaves its status. The status
+  after `try` is its body's, or else its catch's. `exit`, `break`, `continue`, `return`, a stopped
+  job and Ctrl-C all pass through `try`.
+- **Ctrl-C.** Interactively a foreground job ended by Ctrl-C abandons the whole line wherever it
+  ran, so `while true { sleep 1 }` ends at the first Ctrl-C, and neither `try` nor a condition
+  catches it; the prompt shows 130. A Ctrl-C that reaches the shell itself (while it runs only
+  builtins, or between programs) is seen at the start of every loop turn and every function call,
+  to the same effect. A program that catches `SIGINT` and exits on its own is an ordinary failure.
+  A job stopped by Ctrl-Z abandons the rest of a loop or function, as it does the rest of a line.
+  A Ctrl-C typed in the instant after a program ends and before the shell takes the terminal back
+  goes to a process group that is gone, as in other shells, so a loop of very short programs may
+  need a second one.
+- **Script arguments.** `vsh file a b` and `vsh -c 'text' a b` give the script the list `$@args`
+  (`a`, `b`); an interactive session and a script read from standard input have an empty one.
+  `args` is an ordinary list variable, not exported, so an `args` in the environment vsh starts with
+  is not passed on.
+
 ## Milestones
 
 0. **REPL.** Prompt and line editing (`sysl.term.edit`), the language above, `PATH` lookup, pipes,
@@ -218,8 +328,8 @@ cmd $@xs $@(ls)                  # spreading a list, or a command's output one l
 1. **Job control.** *(done)* Each job in its own process group with the terminal handed over
    (`Group.New`, `foreground = true`), Ctrl-C and Ctrl-Z reaching the job and not the shell, `&`,
    `jobs`, `fg`, `bg`, `wait`, and reporting of finished background jobs.
-2. **Control flow.** `if`/`else`, `while`, `for x in ...`, functions, `return`, blocks, and
-   handling failures (`try`).
+2. **Control flow.** *(done)* `if`/`else`, `while`, `for x in ...`, functions, `return`, blocks,
+   and handling failures (`try`), and script arguments (`$@args`).
 3. **Expansion.** *(done)* Globs, `~`, command substitution `(cmd)` (one argument, trailing newline
    removed), lists and `$@xs`.
 4. **Editor.** Persistent history, history search, completion of commands and paths.
@@ -255,7 +365,8 @@ com/vinctus/vsh/   the modules, com.vinctus.vsh.<name>:
   shell/           the shell's state: variables, $status, jobs
   glob/            patterns and the paths they match
   exec/            words to arguments, command substitution, pipelines, redirects, PATH
-                   lookup, &&, ||, starting jobs
+                   lookup, &&, ||, starting jobs, and (control.sysl) blocks, if, loops,
+                   functions and try
   jobs/            waiting for jobs, the job table, terminal modes; __posix__/jobs.c is the shim
   builtins/        cd, pwd, exit, unset, jobs, fg, bg, wait
   repl/            the prompt, the line editor, running a whole text

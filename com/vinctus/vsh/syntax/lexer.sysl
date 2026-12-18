@@ -18,6 +18,8 @@ enum TokenKind
     ErrorGreaterGreater   // 2>>
     ErrorToOutput         // 2>&1
     RightParen            // ), the end of a command substitution
+    LeftBrace             // {, a word of its own: a block opens
+    RightBrace            // }, a word of its own: a block closes
     End
 
 /** What a token is called in a message. */
@@ -36,6 +38,8 @@ describe(kind: TokenKind) -> string = kind match
     ErrorGreaterGreater -> "'2>>'"
     ErrorToOutput -> "'2>&1'"
     RightParen -> "')'"
+    LeftBrace -> "'{'"
+    RightBrace -> "'}'"
     End -> "the end of the input"
 
 struct Token
@@ -164,6 +168,10 @@ struct Lexer
         if character == '\n' then return Ok(self.operator(Newline, 1, at))
         if character == ';' then return Ok(self.operator(Semicolon, 1, at))
         if character == ')' then return Ok(self.operator(RightParen, 1, at))
+        val alone = self.index + 1 >= self.chars.len() || ends_word(next)
+
+        if (character == '{' || character == '}') && alone
+            return Ok(self.operator(if character == '{' then LeftBrace else RightBrace, 1, at))
         if character == '&'
             if next == '&' then return Ok(self.operator(AndAnd, 2, at))
             if next == '>' then
@@ -259,8 +267,10 @@ struct Lexer
                 bare = false
                 builder.part(Substitution(self.substitution(here)?, here))
             elif character == '{' || character == '}'
-                return Err(error_at(s"'${character}' is reserved for blocks, which vsh does not " +
-                                    "have yet; quote it to pass it as it is", here))
+                val role = if character == '{' then "opens" else "closes"
+
+                return Err(error_at(s"'${character}' ${role} a block, so it is a word of its " +
+                                    "own; quote it to pass it as it is", here))
             else
                 builder.push_char(self.advance())
 

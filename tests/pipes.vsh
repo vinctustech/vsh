@@ -5,9 +5,9 @@ printf 'x y z' | tr ' ' '\n' | tr a-z A-Z | cat
 printf '\n'
 false | true
 printf 'false | true: %s\n' $status
-true | false
+try { true | false }
 printf 'true | false: %s\n' $status
-true | sh -c 'exit 5' | true | sh -c 'exit 7'
+try { true | sh -c 'exit 5' | true | sh -c 'exit 7' }
 printf 'last of four: %s\n' $status
 printf 'a\nb\n' |
     wc -l |

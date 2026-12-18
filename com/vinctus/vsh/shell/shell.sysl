@@ -2,9 +2,10 @@ module com.vinctus.vsh.shell
 
 import sysl.buf.{Buf, buf}
 import sysl.env.vars as environment_vars
+import sysl.fs.File
 import sysl.process.Var
 import sysl.signal.Watch
-import com.vinctus.vsh.syntax.Position
+import com.vinctus.vsh.syntax.{Definition, Position}
 
 /** What a variable holds: a string, or a list of them. Only a string can be exported. */
 enum Value
@@ -19,19 +20,35 @@ struct Variable
     value: Value
     exported: bool
 
-/** Why a command could not run: the message, the status it leaves, and where in the source it was. */
+/** What kind of thing went wrong. */
+enum FailureKind
+    // A command could not run: not found, a bad redirect, an undefined variable, a misused builtin.
+    Error
+    // A command ran and its status was not 0. Where the failure is handled (a condition, the left
+    // of `&&` or `||`, a command substitution) it is only that status.
+    Failed
+    // Ctrl-C at a terminal, which abandons the whole line and which `try` does not catch.
+    Interrupted
+
+/** Why a command did not succeed: the message, the status it leaves, where in the source it was,
+ * and what kind of failure it is.
+ */
 struct Failure
     message: string
     status: int
     at: Position
+    kind: FailureKind = FailureKind.Error
 
-/** What happens after a command: go on, leave the shell with a status, or abandon the rest of the
- * line because a foreground job stopped.
+/** What happens after a command: go on, leave the shell with a status, abandon the rest of the
+ * line because a foreground job stopped, or leave the enclosing loop or function.
  */
 enum Flow
     Next
     Exit(code: int)
     Stopped
+    Break
+    Continue
+    Return
 
 /** A terminal's whole mode as the platform keeps it, opaque to the shell. */
 struct TerminalModes
@@ -123,15 +140,46 @@ struct Shell
     quits: Option[&Watch]
     // While a command substitution runs, what its commands write to standard output.
     capture: Option[Buf[u8]]
+    // How the last foreground job's last process ended, for the message of a failure.
+    ended: MemberState
+    // The variables of the function call running, which hide the shell's variables of the same
+    // names; `None` outside a function.
+    locals: Option[Buf[Variable]]
+    functions: Buf[Definition]
+    // How many function calls are running, one inside another.
+    depth: int
+    // Where a command's streams go when it has no redirect of its own: the files a function call's
+    // redirects opened, or `None` for the shell's own streams (or, for output, `capture`).
+    input: Option[File]
+    output: Option[File]
+    error: Option[File]
 
     find(self, name: string) -> Option[usize]
         for index in 0..<self.variables.len()
             if self.variables[index].name == name then return Some(index)
         None
 
-    /** What `name` holds, `$status` included, or `None` where it is not set. */
+    /** Where `name` is among the running function call's variables. */
+    find_local(self, name: string) -> Option[usize]
+        self.locals match
+            Some(locals) ->
+                for index in 0..<locals.len()
+                    if locals[index].name == name then return Some(index)
+                None
+            None -> None
+
+    /** Whether `name` is a variable of the running function call. */
+    is_local(self, name: string) -> bool = self.find_local(name).is_some()
+
+    /** What `name` holds, `$status` included, or `None` where it is not set. A variable of the
+     * running function call hides the shell's variable of the same name.
+     */
     value(self, name: string) -> Option[Value]
         if name == "status" then return Some(Text(self.status.to_string()))
+
+        self.find_local(name) match
+            Some(index) -> return Some(self.locals.unwrap()[index].value)
+            None -> ()
 
         self.find(name) match
             Some(index) -> Some(self.variables[index].value)
@@ -152,8 +200,19 @@ struct Shell
         Some(index) -> self.variables[index].exported
         None -> false
 
-    /** Sets `name` to `value`. An exported variable stays exported, and `export` makes it so. */
+    /** Sets `name` to `value`. Inside a function call, a variable set without `export` is the
+     * call's own. An exported variable stays exported, and `export` makes it so.
+     */
     assign(*self, name: string, value: Value, export: bool)
+        if !export
+            self.locals match
+                Some(locals) ->
+                    self.find_local(name) match
+                        Some(index) -> locals[index] = Variable(name, value, false)
+                        None -> locals.push(Variable(name, value, false))
+                    return
+                None -> ()
+
         self.find(name) match
             Some(index) ->
                 val old = self.variables[index]
@@ -161,13 +220,35 @@ struct Shell
                 self.variables[index] = Variable(name, value, old.exported || export)
             None -> self.variables.push(Variable(name, value, export))
 
-    /** Removes `name`, answering whether it was set. */
+    /** Removes the variable `$name` reads, the running function call's own first, answering whether
+     * it was set.
+     */
     remove(*self, name: string) -> bool
+        self.find_local(name) match
+            Some(index) ->
+                self.locals.unwrap().remove(index)
+                return true
+            None -> ()
+
         self.find(name) match
             Some(index) ->
                 self.variables.remove(index)
                 true
             None -> false
+
+    /** The function named `name`, where one is defined. */
+    function(self, name: string) -> Option[Definition]
+        for definition in self.functions
+            if definition.name == name then return Some(definition)
+        None
+
+    /** Defines a function, in place of one of the same name. */
+    define(*self, definition: Definition)
+        for index in 0..<self.functions.len()
+            if self.functions[index].name == definition.name
+                self.functions[index] = definition
+                return
+        self.functions.push(definition)
 
     /** The environment a started program is given: every exported variable. */
     environment(self) -> Buf[Var]
@@ -185,9 +266,14 @@ struct Shell
         else s"vsh: ${self.source}:${at.line}:${at.column}: ${message}\n"
 end Shell
 
-/** A shell whose variables are the environment it was started with, each exported. */
-new_shell(source: string) -> Shell
+/** A shell whose variables are the environment it was started with, each exported, and `args`, the
+ * list of the script's arguments, which is not.
+ */
+new_shell(source: string, arguments: Buf[string]) -> Shell
     var variables: Buf[Variable] = buf()
 
-    for (name, value) in environment_vars() do variables.push(Variable(name, Text(value), true))
-    Shell(variables, 0, source, false, buf(), 0, 0, -2, None, None, None, None)
+    for (name, value) in environment_vars()
+        if name != "args" then variables.push(Variable(name, Text(value), true))
+    variables.push(Variable("args", Items(arguments), false))
+    Shell(variables, 0, source, false, buf(), 0, 0, -2, None, None, None, None, Ended(0), None,
+          buf(), 0, None, None, None)

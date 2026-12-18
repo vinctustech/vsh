@@ -1,0 +1,1 @@
+vsh: failure.vsh:21:1: printf 'x\n' | grep -q y: exited with status 1

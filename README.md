@@ -22,8 +22,8 @@ sysl build -o vsh
 
 ```
 ./vsh                  an interactive session when standard input is a terminal
-./vsh script.vsh       a script
-./vsh -c 'text'        the text as a script
+./vsh script.vsh a b   a script, given the list $@args (a b)
+./vsh -c 'text' a b    the text as a script, given $@args too
 cmd | ./vsh            the commands on standard input
 ```
 
@@ -31,7 +31,7 @@ cmd | ./vsh            the commands on standard input
 
 ```
 sysl run tests/run.sysl                    transcript tests (builds vsh first)
-sysl run tests/run.sysl -- --interactive   and the job-control tests, through expect
+sysl run tests/run.sysl -- --interactive   and the interactive tests, through expect
 sysl test                                  unit tests
 ```
 

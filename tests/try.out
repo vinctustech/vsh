@@ -1,0 +1,13 @@
+body
+before
+caught status 3: sh -c 'exit 3': exited with status 3
+caught 127: no-such-command: command not found
+caught 1: undefined variable 'undefined'
+caught 1: missing: no such file or directory
+caught 1: no match for '*.none'
+status 0
+status 1
+status 9
+from deep: sh -c 'exit 5': exited with status 5
+outer caught: sh -c 'exit 2': exited with status 2
+x 1

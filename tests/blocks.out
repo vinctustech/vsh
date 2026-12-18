@@ -1,0 +1,13 @@
+a
+b
+c
+d
+after false
+grouped
+after true
+chained
+empty block, status 0
+set /
+{
+}
+{x}

@@ -2,17 +2,34 @@ module com.vinctus.vsh.syntax
 
 import sysl.buf.{Buf, buf}
 
-// The words a later milestone makes keywords. A command may not be named by one now, so that a script
-// written today means the same thing once they are.
-private val reserved = ["if", "else", "while", "for", "return", "try"]
+// The words that begin a control-flow command where a command is expected. `else` and `catch` only
+// continue an `if` or a `try`, so a command may not be named by either.
+private val keywords = ["if", "else", "while", "for", "fn", "return", "break", "continue", "try",
+                        "catch"]
+
+/** Whether `name` is a keyword, which no command or function may be named by. */
+is_keyword(name: string) -> bool
+    for word in keywords
+        if name == word then return true
+    false
+
+/** What ends the script being read: the end of the input, the `)` of a command substitution, or the
+ * `}` of a block.
+ */
+private enum Closer
+    Nothing
+    Paren(at: Position)
+    Brace(at: Position)
 
 struct Parser
     lexer: Lexer
     current: Token
     // Where the token before `current` ended, counted in characters.
     previous_end: usize
-    // Where the `(` is, for the script of a command substitution, which a `)` ends.
-    opened: Option[Position]
+    // How many loops and function bodies enclose the script being read, which `break`, `continue`
+    // and `return` need. A function body starts outside any loop, and so does a substitution.
+    loops: int
+    functions: int
 
     advance(*self) -> Result[unit, SyntaxError]
         self.previous_end = self.lexer.index
@@ -30,18 +47,34 @@ struct Parser
         error_at(s"expected ${wanted}, found ${describe(self.current.kind)}", self.current.at,
                  self.current.kind == End)
 
-    script(*self) -> Result[Script, SyntaxError]
+    /** The current token's text where it is a bare word, as a keyword must be. */
+    bare_word(self) -> Option[string]
+        if self.current.kind != WordToken || !self.current.word.bare then return None
+        self.current.word.literal()
+
+    /** Whether the current token is the bare word `word`. */
+    at_word(self, word: string) -> bool = self.bare_word() match
+        Some(text) -> text == word
+        None -> false
+
+    private script(*self, closer: Closer) -> Result[Script, SyntaxError]
         var chains: Buf[Chain] = buf()
 
         loop
             self.skip_newlines()?
             if self.current.kind == End
-                if self.opened is Some(at) then
-                    return Err(error_at("a '(' opened here is never closed", at, true))
-                break
+                closer match
+                    Paren(at) -> return Err(error_at("a '(' opened here is never closed", at, true))
+                    Brace(at) -> return Err(error_at("a '{' opened here is never closed", at, true))
+                    Nothing -> break
             if self.current.kind == RightParen
-                if self.opened.is_some() then break
-                return Err(error_at("a ')' with no '(' before it", self.current.at))
+                closer match
+                    Paren(_) -> break
+                    Brace(_) -> return Err(self.unexpected("'}'"))
+                    Nothing -> return Err(error_at("a ')' with no '(' before it", self.current.at))
+            if self.current.kind == RightBrace
+                if closer is Brace(_) then break
+                return Err(error_at("a '}' with no '{' before it", self.current.at))
 
             var chain = self.chain()?
 
@@ -50,9 +83,9 @@ struct Parser
                     return Err(error_at("'&' runs one pipeline in the background, " +
                                         "not a chain of '&&' or '||'", self.current.at))
                 for stage in chain.first.stages
-                    if stage is Assign(kind, _, _, at) then
-                        val name = if kind == AssignKind.Let then "let" else "export"
-                        return Err(error_at(s"'${name}' cannot run in the background", at))
+                    if !(stage is Simple(_, _, _)) then
+                        return Err(error_at(s"${stage.keyword()} cannot run in the background",
+                                            stage.position()))
                 chain.background = true
             chains.push(chain)
 
@@ -62,6 +95,7 @@ struct Parser
                 Newline -> self.advance()?
                 End -> ()
                 RightParen -> ()
+                RightBrace -> ()
                 else return Err(self.unexpected("';', '&' or a newline"))
 
         Ok(Script(chains))
@@ -102,15 +136,40 @@ struct Parser
 
         if stages.len() > 1
             for stage in stages
-                if stage is Assign(kind, _, _, at) then
-                    val name = if kind == AssignKind.Let then "let" else "export"
-                    return Err(error_at(s"'${name}' cannot be a stage of a pipeline", at))
+                if !(stage is Simple(_, _, _)) then
+                    return Err(error_at(s"${stage.keyword()} cannot be a stage of a pipeline",
+                                        stage.position()))
 
         Ok(Pipeline(stages, self.lexer.text(start, self.previous_end)))
     end pipeline
 
     command(*self) -> Result[Command, SyntaxError]
         val at = self.current.at
+
+        if self.current.kind == LeftBrace
+            val body = self.block("{")?
+
+            return self.compound(Block(body, at))
+        self.bare_word() match
+            Some(name) ->
+                val control = if name == "if" then Some(self.if_command()?)
+                    elif name == "while" then Some(self.while_command()?)
+                    elif name == "for" then Some(self.for_command()?)
+                    elif name == "fn" then Some(self.function()?)
+                    elif name == "try" then Some(self.try_command()?)
+                    else None
+
+                if control is Some(command) then return self.compound(command)
+                if name == "return" || name == "break" || name == "continue" then
+                    return self.jump(name)
+                if name == "else" then
+                    return Err(error_at("'else' continues an 'if', after its '}' on the same line",
+                                        at))
+                if name == "catch" then
+                    return Err(error_at("'catch' continues a 'try', after its '}' on the same " +
+                                        "line", at))
+            None -> ()
+
         var words: Buf[Word] = buf()
         var redirects: Buf[Redirect] = buf()
 
@@ -149,10 +208,6 @@ struct Parser
         if first.bare
             val name = first.literal().unwrap_or("")
 
-            for word in reserved
-                if name == word then
-                    return Err(error_at(s"'${name}' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name", at))
-
             if name == "let" || name == "export" then return assignment(name, words, redirects, at)
 
         for word in words
@@ -162,7 +217,229 @@ struct Parser
                 return Err(error_at(list_only_in_let, redirect.target.at))
         Ok(Simple(words, redirects, at))
     end command
+
+    /** A control-flow command just read, refused where a redirect follows its `}`. */
+    private compound(self, command: Command) -> Result[Command, SyntaxError]
+        val redirect = self.current.kind match
+            Less -> true
+            Greater -> true
+            GreaterGreater -> true
+            ErrorGreater -> true
+            ErrorGreaterGreater -> true
+            ErrorToOutput -> true
+            else false
+
+        if !redirect then return Ok(command)
+        command match
+            Return(_, _) -> Err(error_at("'return' takes no redirect", self.current.at))
+            Break(_) -> Err(error_at("'break' takes no redirect", self.current.at))
+            Continue(_) -> Err(error_at("'continue' takes no redirect", self.current.at))
+            else Err(error_at(s"${command.keyword()} takes no redirect; redirect the commands " +
+                              "in it, or call a function with the redirect", self.current.at))
+
+    /** A body: `{`, a script, `}`. The `{` may be on a later line than what comes before it. */
+    private block(*self, owner: string) -> Result[Script, SyntaxError]
+        self.skip_newlines()?
+        if self.current.kind != LeftBrace then
+            return Err(self.unexpected(s"'{' to open the body of '${owner}'"))
+
+        val opened = self.current.at
+
+        self.advance()?
+
+        val body = self.script(Brace(opened))?
+
+        self.advance()?
+        Ok(body)
+
+    /** A body inside one more loop. */
+    private loop_body(*self, owner: string) -> Result[Script, SyntaxError]
+        self.loops += 1
+
+        val body = self.block(owner)
+
+        self.loops -= 1
+        body
+
+    /** The condition of an `if` or a `while`, its keyword just read: a chain, up to the `{`. */
+    private condition(*self, owner: string) -> Result[Chain, SyntaxError]
+        self.advance()?
+        if self.current.kind == LeftBrace then
+            return Err(error_at(s"'${owner}' needs a condition before its '{'", self.current.at))
+        if self.current.kind == End then return Err(self.unexpected(s"the condition of '${owner}'"))
+        self.chain()
+
+    /** `if c { } else if c { } else { }`. An `else` follows the `}` before it on the same line. */
+    private if_command(*self) -> Result[Command, SyntaxError]
+        val at = self.current.at
+        var branches: Buf[Branch] = buf()
+        var otherwise: Option[Script] = None
+
+        loop
+            val condition = self.condition("if")?
+
+            branches.push(Branch(condition, self.block("if")?))
+            if !self.at_word("else") then break
+            self.advance()?
+            if self.at_word("if") then continue
+            otherwise = Some(self.block("else")?)
+            break
+
+        Ok(If(branches, otherwise, at))
+    end if_command
+
+    private while_command(*self) -> Result[Command, SyntaxError]
+        val at = self.current.at
+        val condition = self.condition("while")?
+
+        Ok(While(condition, self.loop_body("while")?, at))
+
+    /** `for name in words { }`. The words are read as a command's are, up to the `{`. */
+    private for_command(*self) -> Result[Command, SyntaxError]
+        val at = self.current.at
+        val form = "'for' takes a variable's name, then 'in' and the words"
+
+        self.advance()?
+
+        val name = self.bare_word() match
+            Some(text) ->
+                if !is_name(text) then return Err(error_at(form, self.current.at))
+                text
+            None ->
+                if self.current.kind == End then return Err(self.unexpected("a variable's name"))
+                return Err(error_at(form, self.current.at))
+
+        if name == "status" then return Err(error_at(set_by_the_shell, self.current.at))
+        self.advance()?
+        if !self.at_word("in")
+            if self.current.kind == End then return Err(self.unexpected("'in'"))
+            return Err(error_at(form, self.current.at))
+        self.advance()?
+
+        var words: Buf[Word] = buf()
+
+        while self.current.kind == WordToken
+            if is_list(self.current.word) then
+                return Err(error_at(list_only_in_let, self.current.word.at))
+            words.push(self.current.word)
+            self.advance()?
+
+        Ok(For(name, words, self.loop_body("for")?, at))
+    end for_command
+
+    /** `fn name parameters... { body }`, the last parameter perhaps `@rest`. */
+    private function(*self) -> Result[Command, SyntaxError]
+        val at = self.current.at
+
+        self.advance()?
+
+        val name = self.bare_word() match
+            Some(text) -> text
+            None ->
+                if self.current.kind == End then return Err(self.unexpected("a function's name"))
+                return Err(error_at("'fn' takes the function's name as a plain word",
+                                    self.current.at))
+
+        if !is_function_name(name) then
+            return Err(error_at(s"'${name}' cannot name a function: a name is letters, digits, " +
+                                "'_' and '-', starting with a letter or '_'", self.current.at))
+        if is_keyword(name) || name == "let" || name == "export" then
+            return Err(error_at(s"'${name}' is a keyword, so it cannot name a function",
+                                self.current.at))
+        self.advance()?
+
+        var parameters: Buf[string] = buf()
+        var rest: Option[string] = None
+
+        while self.current.kind == WordToken
+            val where = self.current.at
+            val text = self.bare_word().unwrap_or("")
+
+            if rest.is_some() then
+                return Err(error_at("'@rest' takes the remaining arguments, so it is the last " +
+                                    "parameter", where))
+
+            val parameter = if text.starts_with("@") then text[1..] else text
+
+            if !is_name(parameter) then
+                return Err(error_at("a parameter is a variable's name, or '@name' for the rest " +
+                                    "of the arguments", where))
+            if parameter == "status" then return Err(error_at(set_by_the_shell, where))
+            for other in parameters
+                if other == parameter then
+                    return Err(error_at(s"'${parameter}' names two parameters", where))
+            if text.starts_with("@") then rest = Some(parameter) else parameters.push(parameter)
+            self.advance()?
+
+        val loops = self.loops
+
+        self.loops = 0
+        self.functions += 1
+
+        val body = self.block("fn")
+
+        self.loops = loops
+        self.functions -= 1
+        Ok(Function(Definition(name, parameters, rest, body?, at)))
+    end function
+
+    /** `try { } catch { }`. A `catch` follows the `}` of the `try` on the same line. */
+    private try_command(*self) -> Result[Command, SyntaxError]
+        val at = self.current.at
+
+        self.advance()?
+
+        val body = self.block("try")?
+
+        if !self.at_word("catch") then return Ok(Try(body, None, at))
+        self.advance()?
+        Ok(Try(body, Some(self.block("catch")?), at))
+
+    /** `return [status]`, `break` or `continue`, each refused outside what it leaves. */
+    private jump(*self, name: string) -> Result[Command, SyntaxError]
+        val at = self.current.at
+
+        if name == "return" && self.functions == 0 then
+            return Err(error_at("'return' is only inside a function", at))
+        if name != "return" && self.loops == 0 then
+            return Err(error_at(s"'${name}' is only inside a loop", at))
+        self.advance()?
+
+        var value: Option[Word] = None
+
+        if name == "return" && self.current.kind == WordToken
+            value = Some(self.current.word)
+            self.advance()?
+        if self.current.kind == WordToken
+            val takes = if name == "return" then "at most one status" else "no arguments"
+
+            return Err(error_at(s"'${name}' takes ${takes}", self.current.at))
+
+        val jumped = if name == "return" then Return(value, at)
+            elif name == "break" then Break(at)
+            else Continue(at)
+
+        self.compound(jumped)
+    end jump
 end Parser
+
+private val set_by_the_shell = "'status' is set by the shell, so it cannot be assigned"
+
+/** Whether `name` can name a function: letters, digits, `_` and `-`, starting with a letter or
+ * `_`.
+ */
+private is_function_name(name: string) -> bool
+    var first = true
+
+    for character in name.chars
+        val letter = (character >= 'a' && character <= 'z') ||
+                     (character >= 'A' && character <= 'Z') || character == '_'
+        val digit = character >= '0' && character <= '9'
+
+        if first && !letter then return false
+        if !first && !letter && !digit && character != '-' then return false
+        first = false
+    !first
 
 private val list_only_in_let =
     "a list '@[...]' is only the value of 'let'; spread a list with '$@name'"
@@ -205,20 +482,21 @@ parse(text: string) -> Result[Script, SyntaxError]
         if character == '\u{0}' then return Err(error_at("the input holds a NUL character", Position(1, 1)))
 
     val first = scanner.next_token()?
-    var parser = Parser(scanner, first, 0, None)
+    var parser = Parser(scanner, first, 0, 0, 0)
 
-    parser.script()
+    parser.script(Nothing)
 end parse
 
 /** The script of a command substitution, read from where `outer` stands, just after the `(` at
- * `opened`, to its `)`; `outer` is left after the `)`.
+ * `opened`, to its `)`; `outer` is left after the `)`. It runs apart from the script around it, so
+ * a `break`, `continue` or `return` in it cannot leave a loop or function outside it.
  */
 private[syntax] nested_script(outer: *Lexer, opened: Position) -> Result[Script, SyntaxError]
     var scanner = Lexer(outer.chars, outer.index, outer.line, outer.column)
     val start = scanner.index
     val first = scanner.next_token()?
-    var parser = Parser(scanner, first, start, Some(opened))
-    val script = parser.script()?
+    var parser = Parser(scanner, first, start, 0, 0)
+    val script = parser.script(Paren(opened))?
 
     outer.index = parser.lexer.index
     outer.line = parser.lexer.line

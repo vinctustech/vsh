@@ -1,10 +1,7 @@
-vsh: -c:1:15: '{' is reserved for blocks, which vsh does not have yet; quote it to pass it as it is
-vsh: -c:1:16: '}' is reserved for blocks, which vsh does not have yet; quote it to pass it as it is
+vsh: -c:1:15: '{' opens a block, so it is a word of its own; quote it to pass it as it is
+vsh: -c:1:16: '}' closes a block, so it is a word of its own; quote it to pass it as it is
 vsh: -c:1:17: '|>' (a value pipe) is not supported yet
 vsh: -c:1:9: '&>' is not supported; write '> file 2>&1'
-vsh: -c:1:1: 'if' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name
-vsh: -c:1:1: 'while' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name
-vsh: -c:1:1: 'for' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name
 vsh: -c:1:5: '<<' (a here-document) is not supported
 vsh: -c:1:10: '>&' is not supported; the one stream duplication is '2>&1'
 vsh: -c:1:8: '$' must be followed by a variable name or '{'; write '\$' for a dollar sign

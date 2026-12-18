@@ -1,0 +1,13 @@
+vsh: -c:1:13: f takes 1 argument, not 0
+vsh: -c:1:13: f takes 1 argument, not 2
+vsh: -c:1:11: f takes 0 arguments, not 1
+vsh: -c:1:21: f takes at least 2 arguments, not 1
+vsh: -c:1:20: f: a function cannot be a stage of a pipeline
+vsh: -c:1:31: f: a function cannot be a stage of a pipeline
+vsh: -c:1:19: f: a function cannot run in the background
+vsh: -c:1:1: 'cd' is a builtin, so it cannot be a function
+vsh: -c:1:8: return: '256' is not a status from 0 to 255
+vsh: -c:1:8: return: 'x' is not a status from 0 to 255
+vsh: -c:1:8: f: more than 1000 function calls, one inside another
+vsh: -c:1:19: 'x' is a variable of this function, which cannot be exported
+vsh: function_errors.vsh:27:1: fails: returned status 4

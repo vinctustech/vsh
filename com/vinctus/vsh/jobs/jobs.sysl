@@ -205,6 +205,7 @@ run_foreground(shell: *Shell, index: usize) -> Flow
 
     shell.jobs[index] = job
     shell.status = job.status()
+    shell.ended = job.last()
     if shell.job_control then _ = set_foreground_group(process_group())
 
     if job.state() == Suspended

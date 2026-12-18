@@ -1,5 +1,7 @@
-// vsh: an interactive shell, a script file, `-c text`, or commands read from standard input.
+// vsh: an interactive shell, a script file, `-c text`, or commands read from standard input. The
+// arguments after the file or the text are the script's, the list `$@args`.
 
+import sysl.buf.{Buf, buf}
 import sysl.fs.{IoError, read_text}
 import sysl.io.{read_all, stdin}
 import sysl.text.from_utf8
@@ -7,12 +9,19 @@ import sysl.tty.mode
 import com.vinctus.vsh.repl.{interactive, run_text}
 import com.vinctus.vsh.shell.new_shell
 
-private const usage = "usage: vsh [file | -c text]\n"
+private const usage = "usage: vsh [file [argument ...] | -c text [argument ...]]\n"
+
+/** The arguments from `first` on, which a script sees as `$@args`. */
+private arguments_from(args: []string, first: usize) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for index in first..<args.len do out.push(args[index])
+    out
 
 main(args: []string)
     if args.len == 1
         if mode().is_some()
-            var shell = new_shell("")
+            var shell = new_shell("", buf())
 
             exit(interactive(&shell))
 
@@ -25,20 +34,20 @@ main(args: []string)
             Err(error) ->
                 eprints(s"vsh: stdin: not UTF-8 at byte ${error.offset}\n")
                 exit(2)
-        var shell = new_shell("stdin")
+        var shell = new_shell("stdin", buf())
 
         exit(run_text(&shell, text))
 
     if args[1] == "-c"
-        if args.len != 3
+        if args.len < 3
             eprints(usage)
             exit(2)
 
-        var shell = new_shell("-c")
+        var shell = new_shell("-c", arguments_from(args, 3))
 
         exit(run_text(&shell, args[2]))
 
-    if args[1].starts_with("-") || args.len > 2
+    if args[1].starts_with("-")
         eprints(usage)
         exit(2)
 
@@ -48,6 +57,6 @@ main(args: []string)
         Err(error) ->
             eprints(s"vsh: ${path}: ${error.message()}\n")
             exit(if error == IoError.NotFound then 127 else 126)
-    var shell = new_shell(path)
+    var shell = new_shell(path, arguments_from(args, 2))
 
     exit(run_text(&shell, text))

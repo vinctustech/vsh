@@ -12,4 +12,4 @@ printf 'status after a failed &&: %s\n' $status
 false || printf 'x\n' | tr x X
 true &&
     printf '6 ran\n'
-false; true && printf '7 ran\n'
+try { false }; true && printf '7 ran\n'

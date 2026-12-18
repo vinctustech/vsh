@@ -1,0 +1,76 @@
+# Control flow at a terminal: an unfinished block continues on the next line; a failure abandons
+# the rest of its line and shows only in the prompt; Ctrl-C abandons a whole running loop, and a
+# job stopped inside a loop abandons the rest of it.
+source [file join [file dirname [info script]] common.tcl]
+
+# A block typed over several lines, each after the prompt `> `.
+send "if true \{\r"
+output {\r\n> $} "continuation prompt inside the block"
+send "printf 'in %s\\n' block\r"
+output {\r\n> $} "continuation prompt after the first command"
+send "\} else \{\r"
+output {\r\n> $} "continuation prompt after else"
+send "printf 'not run\\n' \}\r"
+output {\r\nin block\r\n} "output of the block"
+prompt 0
+
+send "fn twice x \{\r"
+output {\r\n> $} "continuation prompt inside the function"
+send "printf '%s%s\\n' \$x \$x\r"
+output {\r\n> $} "continuation prompt before the function ends"
+send "\}\r"
+prompt 0
+type "twice ab"
+output {^abab\r\n} "output of the function"
+prompt 0
+
+# A failure abandons the rest of the line without a message; an error is still reported.
+type "sh -c 'exit 3'; printf 'not run\\n'"
+prompt 3
+type "no-such-command; printf 'not run\\n'"
+output {no-such-command: command not found\r\n} "report of the error"
+prompt 127
+type "false || printf 'handled\\n'"
+output {^handled\r\n} "output after a handled failure"
+prompt 0
+
+# Ctrl-C ends the program running in a loop and abandons the whole loop.
+starts "sleep 37.61"
+send "while true \{ sleep 37.61; printf 'not run\\n' \}\r"
+after 300
+send "\x03"
+prompt 130
+none_left
+
+# A loop that starts no program is abandoned too.
+send "while cd . \{ let x = 1 \}\r"
+after 300
+send "\x03"
+prompt 130
+
+# Ctrl-C inside a function, in a loop.
+starts "sleep 37.62"
+send "fn nap \{ sleep 37.62 \}\r"
+prompt 0
+send "for x in 1 2 3 \{ nap \}\r"
+after 300
+send "\x03"
+prompt 130
+none_left
+
+# A job stopped inside a loop abandons the rest of it.
+starts "sleep 37.63"
+send "for x in 1 2 \{ sleep 37.63; printf 'after %s\\n' \$x \}\r"
+after 300
+send "\x1a"
+output {\[1\]\+ Stopped  sleep 37\.63\r\n} "report of the job stopped in the loop"
+prompt 146
+type "fg"
+output {^sleep 37\.63\r\n} "'fg' showing the job"
+after 300
+send "\x03"
+prompt 130
+
+type "exit"
+ended
+none_left

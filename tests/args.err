@@ -1,0 +1,1 @@
+vsh: -c:1:15: 'args' is a list; spread it with $@args

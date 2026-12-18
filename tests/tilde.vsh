@@ -15,8 +15,8 @@ mkdir 'sub/*'
 cd ~
 pwd
 # Without HOME, or for another user, it is an error.
-$VSH -c 'unset HOME; printf "%s\n" ~/x'
+try { $VSH -c 'unset HOME; printf "%s\n" ~/x' }
 printf 'status %s\n' $status
-$VSH -c 'let HOME = ""; printf "%s\n" ~'
-$VSH -c 'printf "%s\n" ~root'
+try { $VSH -c 'let HOME = ""; printf "%s\n" ~' }
+try { $VSH -c 'printf "%s\n" ~root' }
 printf 'status %s\n' $status

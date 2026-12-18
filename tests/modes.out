@@ -8,5 +8,6 @@ status 2
 status 127
 status 2
 status 2
-status 2
+from a file
+status 0
 after cat

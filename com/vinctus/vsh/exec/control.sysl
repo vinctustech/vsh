@@ -1,0 +1,193 @@
+module com.vinctus.vsh.exec
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.File
+import sysl.signal.INT
+import sysl.text.parse_int
+import com.vinctus.vsh.builtins.is_builtin
+import com.vinctus.vsh.jobs.arrived
+import com.vinctus.vsh.shell.{Break, Continue, Exit, Failed, Failure, Flow, Interrupted, Items,
+                              Next, Return, Shell, Stopped, Text, Variable}
+import com.vinctus.vsh.syntax.{Block, Command, Definition, For, Function, If, Position, Redirect,
+                               Try, While}
+
+// Control flow: blocks, `if`, loops, functions and `try`, all run in the shell's own process. A
+// body is a script, and what leaves it early (`break`, `continue`, `return`, `exit`, a stopped job)
+// comes back as a `Flow`; a failure or an error comes back as an `Err` until something handles it.
+
+// How many function calls may run one inside another before a call is refused.
+private const deepest = 1000
+
+/** An interruption where Ctrl-C reached the shell itself since this was last asked, which happens
+ * at a terminal while the shell holds it between programs.
+ */
+private interrupted(shell: *Shell, at: Position) -> Result[unit, Failure]
+    if arrived(shell.interrupts) then return Err(Failure("", 128 + INT, at, Interrupted))
+    Ok(())
+
+/** What a loop does after its body ran: `Some(flow)` where the loop ends with `flow`. */
+private after_body(flow: Flow) -> Option[Flow] = flow match
+    Next -> None
+    Continue -> None
+    Break -> Some(Next)
+    else Some(flow)
+
+/** Runs a command that is not a simple command or an assignment. */
+run_compound(shell: *Shell, command: Command) -> Result[Flow, Failure]
+    command match
+        Block(body, _) -> run_script(shell, body)
+        If(branches, otherwise, _) ->
+            for branch in branches
+                val flow = run_chain(shell, branch.condition, true)?
+
+                if !(flow is Next) then return Ok(flow)
+                if shell.status == 0 then return run_script(shell, branch.body)
+            otherwise match
+                Some(body) -> run_script(shell, body)
+                None ->
+                    shell.status = 0
+                    Ok(Next)
+        While(condition, body, at) ->
+            loop
+                interrupted(shell, at)?
+
+                val tested = run_chain(shell, condition, true)?
+
+                if !(tested is Next) then return Ok(tested)
+                if shell.status != 0 then break
+                after_body(run_script(shell, body)?) match
+                    Some(flow) ->
+                        if flow is Next then break
+                        return Ok(flow)
+                    None -> ()
+            shell.status = 0
+            Ok(Next)
+        For(name, words, body, at) ->
+            val items = expand_all(shell, words)?
+
+            for item in items
+                interrupted(shell, at)?
+                shell.assign(name, Text(item), false)
+                after_body(run_script(shell, body)?) match
+                    Some(flow) ->
+                        if flow is Next then break
+                        return Ok(flow)
+                    None -> ()
+            shell.status = 0
+            Ok(Next)
+        Function(definition) ->
+            if is_builtin(definition.name) then
+                return Err(Failure(s"'${definition.name}' is a builtin, so it cannot be a function",
+                                   2, definition.at))
+            shell.define(definition)
+            shell.status = 0
+            Ok(Next)
+        Try(body, handler, _) ->
+            val failure = run_script(shell, body) match
+                Ok(flow) -> return Ok(flow)
+                Err(found) -> found
+
+            if failure.kind == Interrupted then return Err(failure)
+            shell.status = failure.status
+            handler match
+                Some(script) ->
+                    shell.assign("error", Text(failure.message), false)
+                    shell.status = failure.status
+                    run_script(shell, script)
+                None -> Ok(Next)
+        Command.Return(value, at) ->
+            value match
+                Some(word) ->
+                    val text = expand_one(shell, word)?
+
+                    shell.status = parse_int(text) match
+                        Ok(code) ->
+                            if code < 0 || code > 255 then return Err(not_a_status(text, at))
+                            code
+                        Err(_) -> return Err(not_a_status(text, at))
+                None -> ()
+            Ok(Return)
+        Command.Break(_) -> Ok(Break)
+        Command.Continue(_) -> Ok(Continue)
+        else Ok(Next)
+end run_compound
+
+private not_a_status(text: string, at: Position) -> Failure =
+    Failure(s"return: '${text}' is not a status from 0 to 255", 2, at)
+
+private arguments(count: int) -> string = if count == 1 then "1 argument" else s"${count} arguments"
+
+/** The file a stream goes to, where it is not the shell's own. */
+private file_of(target: Target) -> Option[File] = target match
+    Into(file) -> Some(file)
+    Borrowed(file) -> Some(file)
+    Inherit -> None
+
+/** Calls the function `definition` with `args`, the first of which is its name, and its redirects,
+ * which apply to everything it runs. Its parameters, and what it sets with `let`, are its own. Its
+ * status is its last command's, or the one `return` gave; one that is not 0 is a failure, named by
+ * `text`, the call as it was written.
+ */
+call(shell: *Shell, definition: Definition, args: Buf[string], redirects: Buf[Redirect],
+     text: string, at: Position) -> Result[Flow, Failure]
+    val name = definition.name
+    val given = int(args.len()) - 1
+    val wanted = int(definition.parameters.len())
+
+    if definition.rest.is_none() && given != wanted then
+        return Err(Failure(s"${name} takes ${arguments(wanted)}, not ${given}", 2, at))
+    if definition.rest.is_some() && given < wanted then
+        return Err(Failure(s"${name} takes at least ${arguments(wanted)}, not ${given}", 2, at))
+    if shell.depth >= deepest then
+        return Err(Failure(s"${name}: more than ${deepest} function calls, one inside another", 1,
+                           at))
+    interrupted(shell, at)?
+
+    var streams = default_streams(shell)
+
+    apply_redirects(shell, redirects, &streams) match
+        Ok(_) -> ()
+        Err(error) ->
+            streams.close_opened()
+            return Err(error)
+
+    var locals: Buf[Variable] = buf()
+
+    for index in 0..<definition.parameters.len()
+        locals.push(Variable(definition.parameters[index], Text(args[index + 1]), false))
+    definition.rest match
+        Some(rest) ->
+            var items: Buf[string] = buf()
+
+            for index in definition.parameters.len() + 1..<args.len() do items.push(args[index])
+            locals.push(Variable(rest, Items(items), false))
+        None -> ()
+
+    val outer_locals = shell.locals
+    val outer_input = shell.input
+    val outer_output = shell.output
+    val outer_error = shell.error
+
+    shell.locals = Some(locals)
+    shell.input = file_of(streams.input)
+    shell.output = file_of(streams.output)
+    shell.error = file_of(streams.error)
+    shell.depth += 1
+    shell.status = 0
+
+    val result = run_script(shell, definition.body)
+
+    shell.depth -= 1
+    shell.locals = outer_locals
+    shell.input = outer_input
+    shell.output = outer_output
+    shell.error = outer_error
+    streams.close_opened()
+
+    val flow = result?
+
+    if flow is Exit(_) || flow is Stopped then return Ok(flow)
+    if shell.status != 0 then
+        return Err(Failure(s"${text}: returned status ${shell.status}", shell.status, at, Failed))
+    Ok(Next)
+end call

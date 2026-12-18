@@ -1,0 +1,13 @@
+true
+status after an if that ran nothing: 0
+else
+b
+neither c nor d
+pipeline
+chain
+condition status 3
+failed on the left
+continued
+brace on the next line
+two
+three

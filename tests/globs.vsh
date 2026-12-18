@@ -29,9 +29,9 @@ bin/*.sh
 printf 'into\n' > *.h
 cat a.h
 # Matching nothing is an error naming the pattern; matching several is wrong for a redirect.
-$VSH -c 'printf "%s\n" *.none; printf "not reached\n"'
+try { $VSH -c 'printf "%s\n" *.none; printf "not reached\n"' }
 printf 'status %s\n' $status
-$VSH -c 'printf "%s\n" "my dir"/*.none'
-$VSH -c 'printf "%s\n" *hidden*'
-$VSH -c 'printf x > *.c'
+try { $VSH -c 'printf "%s\n" "my dir"/*.none' }
+try { $VSH -c 'printf "%s\n" *hidden*' }
+try { $VSH -c 'printf x > *.c' }
 printf 'status %s\n' $status

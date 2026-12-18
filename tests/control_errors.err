@@ -1,0 +1,26 @@
+vsh: -c:1:20: expected '{' to open the body of 'if', found the end of the input
+vsh: -c:1:4: 'if' needs a condition before its '{'
+vsh: -c:1:8: expected '{' to open the body of 'if', found ';'
+vsh: -c:2:1: 'else' continues an 'if', after its '}' on the same line
+vsh: -c:1:1: 'else' continues an 'if', after its '}' on the same line
+vsh: -c:2:1: 'catch' continues a 'try', after its '}' on the same line
+vsh: -c:1:22: 'if' takes no redirect; redirect the commands in it, or call a function with the redirect
+vsh: -c:1:1: 'while' cannot be a stage of a pipeline
+vsh: -c:1:1: 'for' cannot run in the background
+vsh: -c:1:11: expected '{' to open the body of 'while', found the end of the input
+vsh: -c:1:6: expected 'in', found the end of the input
+vsh: -c:1:7: 'for' takes a variable's name, then 'in' and the words
+vsh: -c:1:5: 'status' is set by the shell, so it cannot be assigned
+vsh: -c:1:4: '9' cannot name a function: a name is letters, digits, '_' and '-', starting with a letter or '_'
+vsh: -c:1:4: 'for' is a keyword, so it cannot name a function
+vsh: -c:1:8: 'x' names two parameters
+vsh: -c:1:9: '@rest' takes the remaining arguments, so it is the last parameter
+vsh: -c:1:6: a parameter is a variable's name, or '@name' for the rest of the arguments
+vsh: -c:1:1: 'break' is only inside a loop
+vsh: -c:1:1: 'continue' is only inside a loop
+vsh: -c:1:1: 'return' is only inside a function
+vsh: -c:1:17: 'return' takes at most one status
+vsh: -c:1:20: 'break' takes no redirect
+vsh: -c:1:1: a '{' opened here is never closed
+vsh: -c:1:10: a '}' with no '{' before it
+vsh: -c:1:8: '{' opens a block, so it is a word of its own; quote it to pass it as it is

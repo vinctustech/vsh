@@ -8,19 +8,36 @@ import sysl.signal.{INT, QUIT, send}
 import sysl.text.split
 import com.vinctus.vsh.builtins.{is_builtin, run_builtin}
 import com.vinctus.vsh.jobs.{arrived, run_foreground, touch}
-import com.vinctus.vsh.shell.{Exit, Failure, Flow, Items, Job, Member, Next, Running, Shell}
+import com.vinctus.vsh.shell.{Ended, Exit, Failed, Failure, Flow, Interrupted, Items, Job, Killed,
+                              Member, Next, Running, Shell}
 import com.vinctus.vsh.syntax.{And, Assign, AssignKind, Chain, Or, Pipeline, Position,
-                                         Redirect, RedirectKind, Script, Simple, Word}
+                               Redirect, RedirectKind, Script, Simple, Word}
 
 // Running a parsed script. Every program is started with `sysl.process.spawn`: a pipeline spawns each
 // stage with its streams on pipes and files, and becomes a job that the shell waits for or, after
 // `&`, leaves running. Under job control the job is a process group of its own, and a foreground
 // job is given the terminal before its first program runs.
+//
+// A command whose status is not 0 is a failure, which a chain hands on as an `Err` with the kind
+// `Failed` unless it is handled there: on the left of `&&` or `||`, or anywhere in a condition.
 
-/** Where one of a command's three streams goes: where the shell's own does, or a file or pipe. */
+/** Where one of a command's three streams goes: where the shell's own does, a file or pipe opened
+ * for it, or a file a function call's redirect opened, which the command uses but does not close.
+ */
 enum Target
     Inherit
     Into(file: File)
+    Borrowed(file: File)
+
+/** Where a command's stream goes when it has no redirect of its own. */
+private default_target(file: Option[File]) -> Target = file match
+    Some(opened) -> Borrowed(opened)
+    None -> Inherit
+
+/** A command's streams before its own redirects: the shell's, or a function call's. */
+private[exec] default_streams(shell: *Shell) -> Streams =
+    Streams(default_target(shell.input), default_target(shell.output), default_target(shell.error),
+            buf())
 
 /** A command's three streams, and the files opened for its redirects, which are closed once the
  * command has its own copies.
@@ -45,7 +62,7 @@ private close_target(target: Target)
             var file = opened
 
             _ = file.close()
-        Inherit -> ()
+        else ()
 
 /** The file at `path` opened for a redirect, or the failure that names it. */
 private opened_for(kind: RedirectKind, path: string, at: Position) -> Result[File, Failure]
@@ -77,6 +94,7 @@ apply_redirects(shell: *Shell, redirects: Buf[Redirect], streams: *Streams) -> R
         if redirect.kind == RedirectKind.ErrorToOutput
             streams.error = streams.output match
                 Into(file) -> Into(file)
+                Borrowed(file) -> Borrowed(file)
                 Inherit ->
                     val file = shell_output(redirect.at)?
 
@@ -99,10 +117,12 @@ end apply_redirects
 private input_stdio(target: Target) -> Stdio = target match
     Inherit -> Stdio.Inherit
     Into(file) -> Stdio.FromFile(file)
+    Borrowed(file) -> Stdio.FromFile(file)
 
 private output_stdio(target: Target) -> Stdio = target match
     Inherit -> Stdio.Inherit
     Into(file) -> Stdio.ToFile(file)
+    Borrowed(file) -> Stdio.ToFile(file)
 
 /** Whether `path`, which names a file directly, can be run; the failure says why not. */
 private runnable(path: string, at: Position) -> Result[string, Failure]
@@ -154,7 +174,10 @@ private assign(shell: *Shell, kind: AssignKind, name: string, value: Word, at: P
     val assigned = value_of(shell, value)?
     val export = kind == AssignKind.Export
 
-    if assigned is Items(_) && (export || shell.is_exported(name)) then
+    if export && shell.is_local(name) then
+        return Err(Failure(s"'${name}' is a variable of this function, which cannot be exported", 1,
+                           at))
+    if assigned is Items(_) && (export || (shell.locals.is_none() && shell.is_exported(name))) then
         return Err(Failure(s"'${name}' would be an exported list, and the environment holds only " +
                            "strings", 1, at))
     shell.assign(name, assigned, export)
@@ -163,7 +186,7 @@ private assign(shell: *Shell, kind: AssignKind, name: string, value: Word, at: P
 /** A builtin, with its redirects applied: what it prints goes where its standard output does. */
 private builtin(shell: *Shell, args: Buf[string], redirects: Buf[Redirect],
                 at: Position) -> Result[Flow, Failure]
-    var streams = Streams(Inherit, Inherit, Inherit, buf())
+    var streams = default_streams(shell)
 
     apply_redirects(shell, redirects, &streams) match
         Ok(_) -> ()
@@ -176,6 +199,12 @@ private builtin(shell: *Shell, args: Buf[string], redirects: Buf[Redirect],
             var file = opened
 
             run_builtin(shell, args, &file, at)
+        Borrowed(opened) ->
+            var file = opened
+            val ran = run_builtin(shell, args, &file, at)
+
+            _ = file.flush()
+            ran
         Inherit -> shell.capture match
             Some(captured) ->
                 var sink = bytes_writer()
@@ -207,6 +236,24 @@ private abandon(shell: *Shell, children: Buf[&Spawned])
         _ = running.wait()
     if shell.job_control && !children.is_empty() then _ = set_foreground_group(process_group())
 
+/** The failure of a command that ran and left a status other than 0, named as it was written. */
+private failed(shell: *Shell, text: string, at: Position) -> Failure
+    val how = shell.ended match
+        Killed(signal) -> s"was killed by signal ${signal}"
+        else s"exited with status ${shell.status}"
+
+    Failure(s"${text}: ${how}", shell.status, at, Failed)
+
+/** What a command that ran comes to: its flow, or a failure where its status is not 0. At a
+ * terminal, a foreground job ended by Ctrl-C is an interruption, which abandons the whole line.
+ */
+private completed(shell: *Shell, flow: Flow, text: string, at: Position) -> Result[Flow, Failure]
+    if !(flow is Next) then return Ok(flow)
+    if shell.job_control && shell.ended is Killed(INT) then
+        return Err(Failure("", shell.status, at, Interrupted))
+    if shell.status != 0 then return Err(failed(shell, text, at))
+    Ok(flow)
+
 run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow, Failure]
     val stages = pipeline.stages
 
@@ -224,18 +271,35 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
                 if is_builtin(args[0])
                     if background then return Err(Failure(
                         s"${args[0]}: a builtin cannot run in the background", 2, at))
-                    if stages.len() == 1 then return builtin(shell, args, redirects, at)
-                    return Err(Failure(s"${args[0]}: a builtin cannot be a stage of a pipeline", 2, at))
+                    if stages.len() > 1 then
+                        return Err(Failure(s"${args[0]}: a builtin cannot be a stage of a pipeline",
+                                           2, at))
+                    shell.ended = Ended(0)
+
+                    val flow = builtin(shell, args, redirects, at)?
+
+                    return completed(shell, flow, pipeline.text, at)
+                shell.function(args[0]) match
+                    Some(definition) ->
+                        if background then return Err(Failure(
+                            s"${args[0]}: a function cannot run in the background", 2, at))
+                        if stages.len() > 1 then return Err(Failure(
+                            s"${args[0]}: a function cannot be a stage of a pipeline", 2, at))
+                        return call(shell, definition, args, redirects, pipeline.text, at)
+                    None -> ()
                 prepared.push(Prepared(resolve(shell, args[0], at)?, args, redirects, at))
+            else return run_compound(shell, stage)
 
     val env = shell.environment()
     var children: Buf[&Spawned] = buf()
-    var previous: Target = Inherit
-    // In a command substitution the last stage writes into a pipe the shell reads.
+    val defaults = default_streams(shell)
+    var previous = defaults.input
+    // In a command substitution the last stage writes into a pipe the shell reads, unless a
+    // function call's redirect sends its output elsewhere.
     var capture_read: Target = Inherit
-    var capture_write: Target = Inherit
+    var capture_write = defaults.output
 
-    if shell.capture.is_some()
+    if shell.capture.is_some() && shell.output.is_none()
         pipe() match
             Ok((read_end, write_end)) ->
                 capture_read = Into(read_end)
@@ -246,7 +310,8 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
     for index in 0..<prepared.len()
         val stage = prepared[index]
         val last = index + 1 == prepared.len()
-        var streams = Streams(previous, if last then capture_write else Inherit, Inherit, buf())
+        var streams = Streams(previous, if last then capture_write else Inherit, defaults.error,
+                              buf())
         var next: Target = Inherit
 
         if !last
@@ -326,7 +391,7 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
 
                     captured.extend(read_all(&reader).view())
                     _ = reader.close()
-                Inherit -> ()
+                else ()
         None -> ()
 
     // A key typed after the line was entered and before the job had the terminal reached the shell,
@@ -341,27 +406,49 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
         shell.status = 0
         return Ok(Next)
 
-    Ok(run_foreground(shell, index))
+    val flow = run_foreground(shell, index)
+
+    completed(shell, flow, pipeline.text, prepared[0].at)
 end run_pipeline
 
-run_chain(shell: *Shell, chain: Chain) -> Result[Flow, Failure]
-    val first = run_pipeline(shell, chain.first, chain.background)?
+/** Runs one pipeline of a chain. A failure is handled, leaving only its status, where `handled`
+ * says so.
+ */
+private run_link(shell: *Shell, pipeline: Pipeline, background: bool,
+                 handled: bool) -> Result[Flow, Failure]
+    run_pipeline(shell, pipeline, background) match
+        Ok(flow) -> Ok(flow)
+        Err(failure) ->
+            if !handled || failure.kind != Failed then return Err(failure)
+            shell.status = failure.status
+            Ok(Next)
+
+/** Runs `chain`. A failure of any pipeline but the last is handled; so is a failure of the last
+ * where `condition` says the chain is the condition of an `if` or a `while`.
+ */
+run_chain(shell: *Shell, chain: Chain, condition: bool = false) -> Result[Flow, Failure]
+    val first = run_link(shell, chain.first, chain.background,
+                         condition || !chain.rest.is_empty())?
 
     if !(first is Next) then return Ok(first)
 
-    for link in chain.rest
+    for index in 0..<chain.rest.len()
+        val link = chain.rest[index]
         val runs = link.connector match
             And -> shell.status == 0
             Or -> shell.status != 0
 
         if runs
-            val flow = run_pipeline(shell, link.pipeline, false)?
+            val handled = condition || index + 1 < chain.rest.len()
+            val flow = run_link(shell, link.pipeline, false, handled)?
 
             if !(flow is Next) then return Ok(flow)
     Ok(Next)
 end run_chain
 
-/** Runs every chain of `script` in order, until one exits the shell, stops or fails to run. */
+/** Runs every chain of `script` in order, until one exits the shell, stops, leaves a loop or a
+ * function, fails or cannot run.
+ */
 run_script(shell: *Shell, script: Script) -> Result[Flow, Failure]
     for chain in script.chains
         val flow = run_chain(shell, chain)?

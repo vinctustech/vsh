@@ -3,7 +3,8 @@ module com.vinctus.vsh.syntax
 import sysl.buf.{Buf, buf}
 
 // The tree the parser builds. A script is a list of chains run in order; a chain is pipelines joined
-// by `&&` and `||`; a pipeline is commands joined by `|`.
+// by `&&` and `||`; a pipeline is commands joined by `|`. A command is a simple command, an
+// assignment, or one of the control-flow commands, whose bodies are scripts of their own.
 
 /** A place in the source, both counted from 1. The column counts characters, not bytes. */
 struct Position
@@ -68,13 +69,63 @@ enum AssignKind
     Let
     Export
 
+/** One `if` or `else if`: the condition, and the body run when its status is 0. */
+struct Branch
+    condition: Chain
+    body: Script
+
+/** `fn name parameters... { body }`. `rest` names the final `@rest` parameter, which takes the
+ * remaining arguments as a list.
+ */
+struct Definition
+    name: string
+    parameters: Buf[string]
+    rest: Option[string]
+    body: Script
+    at: Position
+
 enum Command
     Simple(words: Buf[Word], redirects: Buf[Redirect], at: Position)
     Assign(kind: AssignKind, name: string, value: Word, at: Position)
+    // `{ script }`.
+    Block(body: Script, at: Position)
+    // `if c { } else if c { } else { }`: the branches in order, and the body after a last `else`.
+    If(branches: Buf[Branch], otherwise: Option[Script], at: Position)
+    While(condition: Chain, body: Script, at: Position)
+    For(name: string, words: Buf[Word], body: Script, at: Position)
+    Function(definition: Definition)
+    // `try { } catch { }`, the `catch` optional.
+    Try(body: Script, handler: Option[Script], at: Position)
+    Return(value: Option[Word], at: Position)
+    Break(at: Position)
+    Continue(at: Position)
 
     position(self) -> Position = self match
         Simple(_, _, at) -> at
         Assign(_, _, _, at) -> at
+        Block(_, at) -> at
+        If(_, _, at) -> at
+        While(_, _, at) -> at
+        For(_, _, _, at) -> at
+        Function(definition) -> definition.at
+        Try(_, _, at) -> at
+        Return(_, at) -> at
+        Break(at) -> at
+        Continue(at) -> at
+
+    /** How a message names a command that is not a simple one: `'if'`, `'let'` or `a block`. */
+    keyword(self) -> string = self match
+        Simple(_, _, _) -> "a command"
+        Assign(kind, _, _, _) -> if kind == AssignKind.Let then "'let'" else "'export'"
+        Block(_, _) -> "a block"
+        If(_, _, _) -> "'if'"
+        While(_, _, _) -> "'while'"
+        For(_, _, _, _) -> "'for'"
+        Function(_) -> "'fn'"
+        Try(_, _, _) -> "'try'"
+        Return(_, _) -> "'return'"
+        Break(_) -> "'break'"
+        Continue(_) -> "'continue'"
 end Command
 
 struct Pipeline

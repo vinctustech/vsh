@@ -30,16 +30,16 @@ unset xs
 let files = text
 printf '<%s>\n' $files
 # Errors.
-$VSH -c 'let xs = @[a b]; printf "%s\n" $xs'
+try { $VSH -c 'let xs = @[a b]; printf "%s\n" $xs' }
 printf 'status %s\n' $status
-$VSH -c 'let xs = @[a b]; printf "%s\n" "${xs}"'
-$VSH -c 'let s = text; printf "%s\n" $@s'
-$VSH -c 'printf "%s\n" $@missing'
-$VSH -c 'export XS = *.c'
+try { $VSH -c 'let xs = @[a b]; printf "%s\n" "${xs}"' }
+try { $VSH -c 'let s = text; printf "%s\n" $@s' }
+try { $VSH -c 'printf "%s\n" $@missing' }
+try { $VSH -c 'export XS = *.c' }
 printf 'status %s\n' $status
-$VSH -c 'let PATH = @[/bin]'
-$VSH -c 'export XS = @[a]'
+try { $VSH -c 'let PATH = @[/bin]' }
+try { $VSH -c 'export XS = @[a]' }
 printf 'status %s\n' $status
-$VSH -c 'printf "%s\n" @[a b]'
-$VSH -c 'let empty = @[]; $@empty'
+try { $VSH -c 'printf "%s\n" @[a b]' }
+try { $VSH -c 'let empty = @[]; $@empty' }
 printf 'status %s\n' $status

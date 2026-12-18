@@ -7,7 +7,7 @@ wait
 printf 'after wait\n'
 jobs
 sh -c 'exit 3' &
-wait %1
+try { wait %1 }
 printf 'status %s\n' $status
 # `&` separates two commands as `;` does.
 sleep 0.1 & printf 'separated\n'

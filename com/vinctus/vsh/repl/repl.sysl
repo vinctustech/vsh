@@ -9,7 +9,7 @@ import sysl.tty.{mode, raw_of, set_mode}
 import com.vinctus.vsh.exec.run_script
 import com.vinctus.vsh.jobs.{arrived, hang_up_stopped, report, restore_terminal,
                                        save_terminal}
-import com.vinctus.vsh.shell.{Exit, Next, Shell, Stopped}
+import com.vinctus.vsh.shell.{Error, Exit, Shell}
 import com.vinctus.vsh.syntax.{Script, SyntaxError, parse}
 
 /** Standard output for the line editor, flushed at every write so that the prompt and each echoed
@@ -44,7 +44,8 @@ impl Reader for Keys
 private syntax_message(shell: *Shell, error: SyntaxError) -> string = shell.report(error.message, error.at)
 
 /** Runs the whole of `text` as a script and answers the status the shell exits with. A syntax error
- * anywhere stops it before anything runs; a command that cannot run stops it there.
+ * anywhere stops it before anything runs; a command that cannot run, or an unhandled failure, stops
+ * it there.
  */
 run_text(shell: *Shell, text: string) -> int
     val script = parse(text) match
@@ -58,10 +59,9 @@ run_text(shell: *Shell, text: string) -> int
     flush()
     result match
         Ok(Exit(code)) -> code
-        Ok(Next) -> shell.status
-        Ok(Stopped) -> shell.status
+        Ok(_) -> shell.status
         Err(failure) ->
-            eprints(shell.report(failure.message, failure.at))
+            if failure.message != "" then eprints(shell.report(failure.message, failure.at))
             failure.status
 end run_text
 
@@ -157,7 +157,8 @@ private give_back(shell: *Shell, original: Option[int])
         None -> ()
 
 /** The interactive session: read a line, run it, show the status in the next prompt. It ends at
- * Ctrl-D on an empty line, or at `exit`.
+ * Ctrl-D on an empty line, or at `exit`. An error or an unhandled failure abandons the rest of the
+ * line; an error is reported, while a failure shows only as the status in the prompt.
  *
  * Each pipeline is a job with the terminal (see `com.vinctus.vsh.exec`), so Ctrl-C and
  * Ctrl-Z reach the job and not the shell. Before each prompt the jobs that ended or stopped are
@@ -200,9 +201,10 @@ private session(shell: *Shell, ed: *Editor) -> int
                 flush()
                 result match
                     Ok(Exit(code)) -> return code
-                    Ok(Next) -> ()
-                    Ok(Stopped) -> ()
+                    Ok(_) -> ()
                     Err(failure) ->
-                        eprints(shell.report(failure.message, failure.at))
+                        // A failure shows only in the prompt's status.
+                        if failure.kind == Error && failure.message != "" then
+                            eprints(shell.report(failure.message, failure.at))
                         shell.status = failure.status
 end session

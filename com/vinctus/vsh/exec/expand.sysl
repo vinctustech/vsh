@@ -6,7 +6,7 @@ import sysl.signal.INT
 import sysl.text.{from_utf8, str_builder}
 import com.vinctus.vsh.glob.{escape, glob}
 import com.vinctus.vsh.jobs.arrived
-import com.vinctus.vsh.shell.{Exit, Failure, Items, Shell, Text, Value}
+import com.vinctus.vsh.shell.{Exit, Failed, Failure, Items, Shell, Text, Value}
 import com.vinctus.vsh.syntax.{Home, List, Literal, Position, Script, Spread, SpreadSubstitution,
                                Substitution, Variable, Wildcard, Word}
 
@@ -27,26 +27,36 @@ private home(shell: *Shell, at: Position) -> Result[string, Failure]
 
 /** Runs `script` as a command substitution and answers what it wrote to standard output.
  *
- * It runs in the shell's own process, as a subshell would elsewhere: the variables and working
- * directory it changes are put back when it ends, and `exit` ends only it. It has no job control,
- * so its programs share the shell's process group and terminal, and Ctrl-C ends them and abandons
- * the line. `$status` is left as its last command left it.
+ * It runs in the shell's own process, as a subshell would elsewhere: the variables, functions and
+ * working directory it changes are put back when it ends, and `exit` ends only it. It has no job
+ * control, so its programs share the shell's process group and terminal, and Ctrl-C ends them and
+ * abandons the line. A failure in it ends it, as one ends a script, but goes no further: `$status`
+ * is left as its last command, or its failure, left it.
  */
 substitute(shell: *Shell, script: Script, at: Position) -> Result[string, Failure]
     val outer_capture = shell.capture
     val outer_control = shell.job_control
+    val outer_output = shell.output
     val variables = shell.variables.copy()
+    val locals = shell.locals match
+        Some(found) -> Some(found.copy())
+        None -> None
+    val functions = shell.functions.copy()
     val dir = current_dir()
     val captured: Buf[u8] = buf()
 
     shell.capture = Some(captured)
     shell.job_control = false
+    shell.output = None
 
     val result = run_script(shell, script)
 
     shell.capture = outer_capture
     shell.job_control = outer_control
+    shell.output = outer_output
     shell.variables = variables
+    shell.locals = locals
+    shell.functions = functions
     dir match
         Ok(path) -> _ = set_current_dir(path)
         Err(_) -> ()
@@ -54,7 +64,9 @@ substitute(shell: *Shell, script: Script, at: Position) -> Result[string, Failur
     result match
         Ok(Exit(code)) -> shell.status = code
         Ok(_) -> ()
-        Err(failure) -> return Err(failure)
+        Err(failure) ->
+            if failure.kind != Failed then return Err(failure)
+            shell.status = failure.status
     if outer_control && arrived(shell.interrupts) then
         return Err(Failure("interrupted", 128 + INT, at))
 

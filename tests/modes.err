@@ -1,5 +1,5 @@
+vsh: stdin:2:1: sh -c "exit 5": exited with status 5
 vsh: stdin:2:1: expected a command, found '|'
 vsh: no-such-script.vsh: no such file or directory
-usage: vsh [file | -c text]
-usage: vsh [file | -c text]
-usage: vsh [file | -c text]
+usage: vsh [file [argument ...] | -c text [argument ...]]
+usage: vsh [file [argument ...] | -c text [argument ...]]

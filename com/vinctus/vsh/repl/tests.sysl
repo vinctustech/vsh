@@ -60,3 +60,11 @@ an_unfinished_substitution_or_list_is_continued()
 
     assert_eq(got.join(","), "1 chains,1 chains")
     assert_eq(echo, "$ echo (ls |\r\n> wc)\r\n$ let xs = @[a\r\n> b]\r\n$ ")
+
+@test
+an_unfinished_block_is_continued()
+    val (got, echo) = commands_of("if true {\rprintf a\r} else {\rprintf b }\rfn f {\r}\r")
+
+    assert_eq(got.join(","), "1 chains,1 chains")
+    assert_eq(echo, "$ if true {\r\n> printf a\r\n> } else {\r\n> printf b }\r\n" +
+                    "$ fn f {\r\n> }\r\n$ ")
