@@ -1,10 +1,10 @@
-module io.github.vinctustech.vsh.shell
+module com.vinctus.vsh.shell
 
 import sysl.buf.{Buf, buf}
 import sysl.env.vars as environment_vars
 import sysl.process.Var
 import sysl.signal.Watch
-import io.github.vinctustech.vsh.syntax.Position
+import com.vinctus.vsh.syntax.Position
 
 /** A variable. One table holds both kinds: an exported one is also in the environment of every
  * program the shell starts.

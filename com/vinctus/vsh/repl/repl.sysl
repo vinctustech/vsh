@@ -1,4 +1,4 @@
-module io.github.vinctustech.vsh.repl
+module com.vinctus.vsh.repl
 
 import sysl.fs.current_dir
 import sysl.io.{FdReader, Reader, stdin}
@@ -6,11 +6,11 @@ import sysl.process.{foreground_group, process_group, set_foreground_group, set_
 import sysl.signal.{INT, QUIT, TSTP, TTIN, TTOU, ignore, send, watch}
 import sysl.term.edit.{Editor, editor}
 import sysl.tty.{mode, raw_of, set_mode}
-import io.github.vinctustech.vsh.exec.run_script
-import io.github.vinctustech.vsh.jobs.{arrived, hang_up_stopped, report, restore_terminal,
+import com.vinctus.vsh.exec.run_script
+import com.vinctus.vsh.jobs.{arrived, hang_up_stopped, report, restore_terminal,
                                        save_terminal}
-import io.github.vinctustech.vsh.shell.{Exit, Next, Shell, Stopped}
-import io.github.vinctustech.vsh.syntax.{Script, SyntaxError, parse}
+import com.vinctus.vsh.shell.{Exit, Next, Shell, Stopped}
+import com.vinctus.vsh.syntax.{Script, SyntaxError, parse}
 
 /** Standard output for the line editor, flushed at every write so that the prompt and each echoed
  * keystroke appear at once rather than when a newline reaches C's buffer.
@@ -159,7 +159,7 @@ private give_back(shell: *Shell, original: Option[int])
 /** The interactive session: read a line, run it, show the status in the next prompt. It ends at
  * Ctrl-D on an empty line, or at `exit`.
  *
- * Each pipeline is a job with the terminal (see `io.github.vinctustech.vsh.exec`), so Ctrl-C and
+ * Each pipeline is a job with the terminal (see `com.vinctus.vsh.exec`), so Ctrl-C and
  * Ctrl-Z reach the job and not the shell. Before each prompt the jobs that ended or stopped are
  * reported and the terminal is put back into the shell's mode, whatever a stopped or killed program
  * left it in.

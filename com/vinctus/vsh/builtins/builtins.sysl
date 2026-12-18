@@ -1,4 +1,4 @@
-module io.github.vinctustech.vsh.builtins
+module com.vinctus.vsh.builtins
 
 import sysl.buf.Buf
 import sysl.fs.{current_dir, set_current_dir}
@@ -6,10 +6,10 @@ import sysl.process.set_foreground_group
 import sysl.signal.INT
 import sysl.text.parse_int
 import sysl.time.{millis, sleep}
-import io.github.vinctustech.vsh.jobs.{any_stopped, arrived, describe_job, find_job, poll,
+import com.vinctus.vsh.jobs.{any_stopped, arrived, describe_job, find_job, poll,
                                        restore_terminal, resume, run_foreground, touch}
-import io.github.vinctustech.vsh.shell.{Done, Exit, Failure, Flow, Next, Shell, Suspended}
-import io.github.vinctustech.vsh.syntax.Position
+import com.vinctus.vsh.shell.{Done, Exit, Failure, Flow, Next, Shell, Suspended}
+import com.vinctus.vsh.syntax.Position
 
 // The commands the shell runs itself, because they change the shell: `cd`, `pwd`, `exit`, `unset`,
 // and the job commands `jobs`, `fg`, `bg` and `wait`. `let` and `export` are syntax rather than

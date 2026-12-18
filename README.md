@@ -9,8 +9,8 @@ language and milestones.
 
 ## Layout
 
-`bin/vsh.sysl` is the executable, and the shell's modules are under `io/github/vinctustech/vsh/`
-(`io.github.vinctustech.vsh.syntax` and the rest). [ROADMAP.md](ROADMAP.md) lists them.
+`bin/vsh.sysl` is the executable, and the shell's modules are under `com/vinctus/vsh/`
+(`com.vinctus.vsh.syntax` and the rest). [ROADMAP.md](ROADMAP.md) lists them.
 
 ## Building
 

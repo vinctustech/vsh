@@ -1,15 +1,15 @@
-module io.github.vinctustech.vsh.exec
+module com.vinctus.vsh.exec
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{File, IoError, append, create, executable, is_file, metadata, open, open_options, open_with}
 import sysl.process.{Group, Spawned, Stdio, pipe, process_group, set_foreground_group, spawn}
 import sysl.signal.{INT, QUIT, send}
 import sysl.text.split
-import io.github.vinctustech.vsh.builtins.{is_builtin, run_builtin}
-import io.github.vinctustech.vsh.expand.{expand, expand_all}
-import io.github.vinctustech.vsh.jobs.{arrived, run_foreground, touch}
-import io.github.vinctustech.vsh.shell.{Exit, Failure, Flow, Job, Member, Next, Running, Shell}
-import io.github.vinctustech.vsh.syntax.{And, Assign, AssignKind, Chain, Or, Pipeline, Position,
+import com.vinctus.vsh.builtins.{is_builtin, run_builtin}
+import com.vinctus.vsh.expand.{expand, expand_all}
+import com.vinctus.vsh.jobs.{arrived, run_foreground, touch}
+import com.vinctus.vsh.shell.{Exit, Failure, Flow, Job, Member, Next, Running, Shell}
+import com.vinctus.vsh.syntax.{And, Assign, AssignKind, Chain, Or, Pipeline, Position,
                                          Redirect, RedirectKind, Script, Simple, Word}
 
 // Running a parsed script. Every program is started with `sysl.process.spawn`: a pipeline spawns each

@@ -26,7 +26,7 @@ main()
     println("got", line.unwrap_or(""))
 ```
 
-Workaround: `io/github/vinctustech/vsh/repl/repl.sysl` hands the editor a `Writer` of its own that
+Workaround: `com/vinctus/vsh/repl/repl.sysl` hands the editor a `Writer` of its own that
 calls `flush()` after
 every write.
 
@@ -37,7 +37,7 @@ standard output goes. `sysl.process.Stdio` names each stream's own `Inherit` onl
 public way to get a `File` for descriptor 1 (`sysl.fs.adopted` is `private[sysl]`, and would close the
 descriptor when dropped).
 
-Workaround: `io/github/vinctustech/vsh/exec/exec.sysl` opens `/dev/fd/1` for writing and passes it
+Workaround: `com/vinctus/vsh/exec/exec.sysl` opens `/dev/fd/1` for writing and passes it
 as `Stdio.ToFile`. That
 is a path of the platform's, which vsh otherwise avoids; a `Stdio.ToStdout` (and `ToStderr`), or a
 `File` that borrows a descriptor without owning it, would remove it.
@@ -72,7 +72,7 @@ main()
     _ = child.kill(9)
 ```
 
-Workaround: `io/github/vinctustech/vsh/jobs/__posix__/jobs.c`, a C shim beside the module that
+Workaround: `com/vinctus/vsh/jobs/__posix__/jobs.c`, a C shim beside the module that
 declares it, answers
 `vsh_wait` over `waitpid` with `WUNTRACED | WCONTINUED` and decodes the status with C's own macros
 (`WIFSTOPPED` and the rest have no symbol, so a shim rather than an `extern` to `waitpid`). vsh
@@ -128,6 +128,6 @@ main()
     println(typed.read([0; 64]).len)   // 0: the editor took the bytes after the line too
 ```
 
-Workaround: `io/github/vinctustech/vsh/repl/repl.sysl` hands the editor a `Reader` of its own
+Workaround: `com/vinctus/vsh/repl/repl.sysl` hands the editor a `Reader` of its own
 (`Keys`) that reads standard input one byte per call. An editor that stops reading at the end of a
 line, or a way to take back what it has buffered, would remove it.

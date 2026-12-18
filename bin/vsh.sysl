@@ -4,8 +4,8 @@ import sysl.fs.{IoError, read_text}
 import sysl.io.{read_all, stdin}
 import sysl.text.from_utf8
 import sysl.tty.mode
-import io.github.vinctustech.vsh.repl.{interactive, run_text}
-import io.github.vinctustech.vsh.shell.new_shell
+import com.vinctus.vsh.repl.{interactive, run_text}
+import com.vinctus.vsh.shell.new_shell
 
 private const usage = "usage: vsh [file | -c text]\n"
 

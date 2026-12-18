@@ -189,7 +189,7 @@ not change.
 sysl.hocon         package
 bin/vsh.sysl       the executable: chooses interactive, file, -c or stdin
 
-io/github/vinctustech/vsh/   the modules, io.github.vinctustech.vsh.<name>:
+com/vinctus/vsh/   the modules, com.vinctus.vsh.<name>:
   syntax/          lexer, parser and the tree they build
   shell/           the shell's state: variables, $status, jobs
   expand/          words to arguments

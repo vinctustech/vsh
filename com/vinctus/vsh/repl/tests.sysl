@@ -1,4 +1,4 @@
-module io.github.vinctustech.vsh.repl
+module com.vinctus.vsh.repl
 @tests
 
 import sysl.buf.{Buf, buf}

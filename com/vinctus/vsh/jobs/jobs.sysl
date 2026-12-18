@@ -1,12 +1,12 @@
-module io.github.vinctustech.vsh.jobs
+module com.vinctus.vsh.jobs
 
 import sysl.buf.{Buf, buf}
 import sysl.process.{process_group, set_foreground_group}
 import sysl.signal.{CONT, HUP, INT, QUIT, Watch, send}
-import io.github.vinctustech.vsh.shell.{Active, Done, Ended, Failure, Flow, Halted, Job, Killed,
+import com.vinctus.vsh.shell.{Active, Done, Ended, Failure, Flow, Halted, Job, Killed,
                                         Member, Next, Running, Shell, Stopped, Suspended,
                                         TerminalModes}
-import io.github.vinctustech.vsh.syntax.Position
+import com.vinctus.vsh.syntax.Position
 
 // Jobs: pipelines the shell has started and keeps track of until they end. With job control each
 // job is a process group, and the foreground one holds the terminal.
