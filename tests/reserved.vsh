@@ -1,13 +1,8 @@
 # Syntax that a later version gives a meaning is refused now rather than read some other way.
 # Each case runs in its own vsh, which exits with status 2.
-$VSH -c 'printf "%s\n" *.txt'
-printf 'status %s\n' $status
-$VSH -c 'printf "%s\n" a?'
-$VSH -c 'printf "%s\n" [abc]'
-$VSH -c 'printf "%s\n" ~/x'
-$VSH -c 'printf "%s\n" (pwd)'
 $VSH -c 'printf "%s\n" {a}'
-$VSH -c 'printf "%s\n" $@xs'
+printf 'status %s\n' $status
+$VSH -c 'printf "%s\n" a}'
 $VSH -c 'printf "%s\n" a |> cat'
 $VSH -c 'sleep 1 &> f'
 $VSH -c 'if true'

@@ -1,0 +1,30 @@
+<a b>
+<one>
+<two
+>
+<>
+<>
+<x
+y>
+<[in quotes]>
+<file-7.log>
+<(not run)>
+<a b >
+<or then>
+<<dir>>
+<outer-inner>
+<*.c>
+<a.cb.c>
+<out>
+<x> status 1
+status 3
+status 0
+<inner />
+<outer> <dir>
+<before> status 4
+<to a file>
+<err>
+<200000>
+200000
+<300000>
+named

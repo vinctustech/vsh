@@ -1,0 +1,249 @@
+module com.vinctus.vsh.glob
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entry_bytes, link_metadata}
+import sysl.text.{from_utf8, str_builder}
+
+// Patterns and the file names they match. A pattern is text in which `*`, `?` and `[...]` are
+// wildcards and `\` makes the character after it literal, which is how the shell keeps quoted text,
+// a variable's value and the home directory from being read as wildcards.
+
+/** Whether `character` means something in a pattern, and is escaped to stand for itself. */
+private is_special(character: char) -> bool =
+    character == '*' || character == '?' || character == '[' || character == ']' ||
+    character == '\\'
+
+/** `text` as a pattern that matches exactly `text`. */
+escape(text: string) -> string
+    var out = str_builder()
+
+    for character in text.chars
+        if is_special(character) then out.push_char('\\')
+        out.push_char(character)
+    out.finish()
+
+/** `pattern` with its escapes removed: the text a pattern with no wildcard stands for. */
+unescape(pattern: string) -> string
+    var out = str_builder()
+    var escaped = false
+
+    for character in pattern.chars
+        if character == '\\' && !escaped then
+            escaped = true
+        else
+            out.push_char(character)
+            escaped = false
+    out.finish()
+
+/** Whether `pattern` holds a wildcard that is not escaped. */
+has_wildcard(pattern: string) -> bool
+    var escaped = false
+
+    for character in pattern.chars
+        if escaped then
+            escaped = false
+        elif character == '\\' then
+            escaped = true
+        elif character == '*' || character == '?' || character == '[' then
+            return true
+    false
+
+private chars_of(text: string) -> Buf[char]
+    var out: Buf[char] = buf()
+
+    for character in text.chars do out.push(character)
+    out
+
+/** Whether the class starting at `pattern[start]`, just after its `[`, holds `character`, and the
+ * index just past its `]`; `None` where the class is never closed.
+ */
+private class_match(pattern: Buf[char], start: usize, character: char) -> Option[(bool, usize)]
+    var index = start
+    var negated = false
+
+    if index < pattern.len() && (pattern[index] == '!' || pattern[index] == '^')
+        negated = true
+        index += 1
+
+    var found = false
+    var first = true
+
+    loop
+        if index >= pattern.len() then return None
+
+        var low = pattern[index]
+
+        // A `]` first in the class is one of its characters rather than its end.
+        if low == ']' && !first then break
+        first = false
+        if low == '\\' && index + 1 < pattern.len()
+            index += 1
+            low = pattern[index]
+        index += 1
+
+        var high = low
+
+        if index + 1 < pattern.len() && pattern[index] == '-' && pattern[index + 1] != ']'
+            index += 1
+            high = pattern[index]
+            if high == '\\' && index + 1 < pattern.len()
+                index += 1
+                high = pattern[index]
+            index += 1
+        if character >= low && character <= high then found = true
+
+    Some((found != negated, index + 1))
+end class_match
+
+/** Whether `name`, one component of a path, matches `pattern`, one component of a pattern. */
+matches(pattern: string, name: string) -> bool
+    val wanted = chars_of(pattern)
+    val text = chars_of(name)
+    var at: usize = 0
+    var position: usize = 0
+    // Where the last `*` was, and where in `name` it began matching, to try it one longer.
+    var star: Option[(usize, usize)] = None
+
+    loop
+        if position < text.len() && at < wanted.len()
+            val character = wanted[at]
+
+            if character == '*'
+                at += 1
+                star = Some((at, position))
+                continue
+            if character == '?'
+                at += 1
+                position += 1
+                continue
+            if character == '['
+                class_match(wanted, at + 1, text[position]) match
+                    Some((true, next)) ->
+                        at = next
+                        position += 1
+                        continue
+                    Some((false, _)) -> ()
+                    None -> ()
+            else
+                var literal = character
+                var width: usize = 1
+
+                if literal == '\\' && at + 1 < wanted.len()
+                    literal = wanted[at + 1]
+                    width = 2
+                if literal == text[position]
+                    at += width
+                    position += 1
+                    continue
+        elif position >= text.len()
+            while at < wanted.len() && wanted[at] == '*' do at += 1
+            return at == wanted.len()
+
+        star match
+            Some((after, began)) ->
+                at = after
+                position = began + 1
+                star = Some((after, began + 1))
+            None -> return false
+end matches
+
+/** The pattern split at each `/`. A class cannot hold a `/`, which the lexer refuses. */
+private components(pattern: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for piece in pattern.split("/") do out.push(piece)
+    out
+
+private joined(base: string, name: string) -> string =
+    if base == "" then name elif base.ends_with("/") then s"${base}${name}" else s"${base}/${name}"
+
+/** The names in directory `base` ("" for the working directory) that are text, or none where it
+ * cannot be listed.
+ */
+private listed(base: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val names = entry_bytes(if base == "" then "." else base) match
+        Ok(found) -> found
+        Err(_) -> return out
+
+    for name in names
+        from_utf8(name.view()) match
+            Ok(text) -> out.push(text)
+            Err(_) -> ()
+    out
+
+private is_real_dir(path: string) -> bool = link_metadata(path) match
+    Ok(meta) -> meta.is_dir()
+    Err(_) -> false
+
+/** `base` and every directory beneath it whose name does not start with `.`; symbolic links are
+ * not followed.
+ */
+private directories_beneath(base: string, out: *Buf[string])
+    out.push(base)
+    for name in listed(base)
+        val path = joined(base, name)
+
+        if !name.starts_with(".") && is_real_dir(path) then directories_beneath(path, out)
+
+/** The paths in `bases` extended by one pattern component. */
+private step(bases: Buf[string], component: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if !has_wildcard(component)
+        val name = unescape(component)
+
+        for base in bases do out.push(joined(base, name))
+        return out
+
+    // A name starting with `.` is matched only by a component that starts with one itself.
+    val dot = component.starts_with(".") || component.starts_with("\\.")
+
+    for base in bases
+        for name in listed(base)
+            if name.starts_with(".") && !dot then continue
+            if matches(component, name) then out.push(joined(base, name))
+    out
+
+/** Every existing path that `pattern` matches, sorted by their bytes. `**` as a whole component is
+ * any number of directories, so `**` as the last component is everything beneath.
+ */
+glob(pattern: string) -> Buf[string]
+    var parts = components(pattern)
+    var paths: Buf[string] = buf()
+
+    paths.push("")
+    if parts.len() > 0 && parts[0] == "" && parts.len() > 1
+        paths[0] = "/"
+        parts.remove(0)
+
+    var checked = false
+
+    for index in 0..<parts.len()
+        val component = parts[index]
+
+        if component == "**"
+            var deeper: Buf[string] = buf()
+
+            for base in paths do directories_beneath(base, &deeper)
+            paths = deeper
+            if index + 1 == parts.len()
+                paths = step(paths, "*")
+            checked = true
+            continue
+        checked = has_wildcard(component)
+        paths = step(paths, component)
+
+    var found: Buf[string] = buf()
+
+    for path in paths
+        if path == "" then continue
+        if checked || link_metadata(path).is_ok() then found.push(path)
+    found.sort_stable()
+
+    var unique: Buf[string] = buf()
+
+    for path in found
+        if unique.is_empty() || unique[unique.len() - 1] != path then unique.push(path)
+    unique
+end glob

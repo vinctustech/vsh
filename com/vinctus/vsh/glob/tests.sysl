@@ -1,0 +1,81 @@
+module com.vinctus.vsh.glob
+@tests
+
+import sysl.buf.Buf
+import sysl.fs.{make_dir, make_temp_dir, remove_dir_all, write_bytes}
+
+@test
+a_star_matches_any_run_of_characters()
+    assert(matches("*", "abc"))
+    assert(matches("*", ""))
+    assert(matches("a*c", "abbbc"))
+    assert(matches("*.c", "main.c"))
+    assert(!matches("*.c", "main.h"))
+    assert(matches("a*b*c", "aXbYbZc"))
+    assert(!matches("a*b*c", "aXbYbZ"))
+
+@test
+a_question_mark_matches_one_character()
+    assert(matches("a?c", "abc"))
+    assert(!matches("a?c", "ac"))
+    assert(matches("??", "éa"))
+    assert(!matches("?", ""))
+
+@test
+a_class_matches_one_of_its_characters()
+    assert(matches("[abc]", "b"))
+    assert(!matches("[abc]", "d"))
+    assert(matches("[a-c]x", "bx"))
+    assert(!matches("[a-c]x", "dx"))
+    assert(matches("[!a-c]", "d"))
+    assert(matches("[^a-c]", "d"))
+    assert(!matches("[!a-c]", "a"))
+    assert(matches("[]]", "]"))
+    assert(matches("[a-]", "-"))
+    assert(matches("[\\]]", "]"))
+
+@test
+an_escaped_wildcard_is_literal()
+    assert(matches("a\\*", "a*"))
+    assert(!matches("a\\*", "ab"))
+    assert(matches("\\[x]", "[x]"))
+    assert(!matches("\\[x]", "x"))
+
+@test
+escape_and_unescape_are_inverses()
+    assert_eq(escape("a*b?[c]\\"), "a\\*b\\?\\[c\\]\\\\")
+    assert_eq(unescape(escape("a*b?[c]\\")), "a*b?[c]\\")
+    assert(!has_wildcard(escape("*?[")))
+    assert(has_wildcard("x\\**"))
+    assert(!has_wildcard("plain"))
+
+private joined_list(paths: Buf[string]) -> string = paths.join(" ")
+
+@test
+glob_lists_sorted_matches_and_hides_dotfiles()
+    val dir = make_temp_dir("vsh-glob").unwrap()
+
+    write_bytes(s"${dir}/b.c", []).unwrap()
+    write_bytes(s"${dir}/a.c", []).unwrap()
+    write_bytes(s"${dir}/Z.c", []).unwrap()
+    write_bytes(s"${dir}/.hidden.c", []).unwrap()
+    make_dir(s"${dir}/sub").unwrap()
+    make_dir(s"${dir}/sub/deep").unwrap()
+    make_dir(s"${dir}/.git").unwrap()
+    write_bytes(s"${dir}/sub/x.c", []).unwrap()
+    write_bytes(s"${dir}/sub/deep/y.c", []).unwrap()
+    write_bytes(s"${dir}/.git/z.c", []).unwrap()
+
+    val base = escape(dir)
+
+    assert_eq(joined_list(glob(s"${base}/*.c")), s"${dir}/Z.c ${dir}/a.c ${dir}/b.c")
+    assert_eq(joined_list(glob(s"${base}/.*")), s"${dir}/.git ${dir}/.hidden.c")
+    assert_eq(joined_list(glob(s"${base}/*/")), s"${dir}/sub/")
+    assert_eq(joined_list(glob(s"${base}/*/x.c")), s"${dir}/sub/x.c")
+    assert_eq(joined_list(glob(s"${base}/**/*.c")),
+              s"${dir}/Z.c ${dir}/a.c ${dir}/b.c ${dir}/sub/deep/y.c ${dir}/sub/x.c")
+    assert_eq(joined_list(glob(s"${base}/sub/**")),
+              s"${dir}/sub/deep ${dir}/sub/deep/y.c ${dir}/sub/x.c")
+    assert_eq(joined_list(glob(s"${base}/*.h")), "")
+    remove_dir_all(dir).unwrap()
+end glob_lists_sorted_matches_and_hides_dotfiles

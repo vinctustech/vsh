@@ -1,0 +1,4 @@
+vsh: -c:1:15: no match for '*.none'
+vsh: -c:1:15: no match for 'my dir/*.none'
+vsh: -c:1:15: no match for '*hidden*'
+vsh: -c:1:12: a redirect takes one file, and this word gives 5

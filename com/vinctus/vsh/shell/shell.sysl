@@ -6,12 +6,17 @@ import sysl.process.Var
 import sysl.signal.Watch
 import com.vinctus.vsh.syntax.Position
 
+/** What a variable holds: a string, or a list of them. Only a string can be exported. */
+enum Value
+    Text(text: string)
+    Items(items: Buf[string])
+
 /** A variable. One table holds both kinds: an exported one is also in the environment of every
  * program the shell starts.
  */
 struct Variable
     name: string
-    value: string
+    value: Value
     exported: bool
 
 /** Why a command could not run: the message, the status it leaves, and where in the source it was. */
@@ -116,6 +121,8 @@ struct Shell
     // Ctrl-C and Ctrl-\ counted while the shell holds the terminal outside the line editor.
     interrupts: Option[&Watch]
     quits: Option[&Watch]
+    // While a command substitution runs, what its commands write to standard output.
+    capture: Option[Buf[u8]]
 
     find(self, name: string) -> Option[usize]
         for index in 0..<self.variables.len()
@@ -123,15 +130,30 @@ struct Shell
         None
 
     /** What `name` holds, `$status` included, or `None` where it is not set. */
-    lookup(self, name: string) -> Option[string]
-        if name == "status" then return Some(self.status.to_string())
+    value(self, name: string) -> Option[Value]
+        if name == "status" then return Some(Text(self.status.to_string()))
 
         self.find(name) match
             Some(index) -> Some(self.variables[index].value)
             None -> None
 
+    /** The string `name` holds, or `None` where it is not set or holds a list. */
+    lookup(self, name: string) -> Option[string] = self.value(name) match
+        Some(Text(text)) -> Some(text)
+        else None
+
+    /** The directory `~` stands for: `$HOME`, where it is a string and not empty. */
+    home(self) -> Option[string] = self.lookup("HOME") match
+        Some(dir) -> if dir == "" then None else Some(dir)
+        None -> None
+
+    /** Whether `name` is set and exported. */
+    is_exported(self, name: string) -> bool = self.find(name) match
+        Some(index) -> self.variables[index].exported
+        None -> false
+
     /** Sets `name` to `value`. An exported variable stays exported, and `export` makes it so. */
-    assign(*self, name: string, value: string, export: bool)
+    assign(*self, name: string, value: Value, export: bool)
         self.find(name) match
             Some(index) ->
                 val old = self.variables[index]
@@ -152,7 +174,8 @@ struct Shell
         var out: Buf[Var] = buf()
 
         for variable in self.variables
-            if variable.exported then out.push(Var(variable.name, variable.value))
+            if variable.exported && variable.value is Text(text) then
+                out.push(Var(variable.name, text))
         out
 
     /** `message` as the shell reports it: prefixed with the place in the source, and in a script
@@ -166,5 +189,5 @@ end Shell
 new_shell(source: string) -> Shell
     var variables: Buf[Variable] = buf()
 
-    for (name, value) in environment_vars() do variables.push(Variable(name, value, true))
-    Shell(variables, 0, source, false, buf(), 0, 0, -2, None, None, None)
+    for (name, value) in environment_vars() do variables.push(Variable(name, Text(value), true))
+    Shell(variables, 0, source, false, buf(), 0, 0, -2, None, None, None, None)

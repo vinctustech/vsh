@@ -1,0 +1,9 @@
+vsh: -c:1:32: 'xs' is a list; spread it with $@xs
+vsh: -c:1:33: 'xs' is a list; spread it with $@xs
+vsh: -c:1:29: 's' is a string, not a list; write $s
+vsh: -c:1:15: undefined variable 'missing'
+vsh: -c:1:1: 'XS' would be an exported list, and the environment holds only strings
+vsh: -c:1:1: 'PATH' would be an exported list, and the environment holds only strings
+vsh: -c:1:13: the environment holds only strings, so 'export' takes no list
+vsh: -c:1:15: a list '@[...]' is only the value of 'let'; spread a list with '$@name'
+vsh: -c:1:18: the command's words expand to nothing

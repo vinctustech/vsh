@@ -44,6 +44,11 @@ jobs   fg [%n]   bg [%n]         # job control; Ctrl-Z stops the foreground job
 wait [%n]                        # wait for background jobs
 cd dir   pwd   exit [n]          # builtins
 $status                          # status of the last command or pipeline
+ls *.c src/**/*.h [a-c]?.txt     # patterns: the matching paths, sorted; no match is an error
+cd ~/notes                       # ~ alone or before / at the start of a word: $HOME
+echo (date +%s) "in (pwd)"       # command substitution: one argument, less one trailing newline
+let xs = @[a 'b c' *.c]          # a list, the value of let; a pattern or a spread is one too
+cmd $@xs $@(ls)                  # spreading a list, or a command's output one line per argument
 ```
 
 ### Decisions made in milestone 0
@@ -61,8 +66,8 @@ $status                          # status of the last command or pipeline
 - **Variables.** One table holds every variable. The environment vsh starts with is exported. `let`
   sets a variable and leaves an exported one exported; `export` sets one and exports it. `$status` is
   set by the shell alone. `unset` of a name that is not set is an error.
-- **Quoting.** Inside `"..."`, `\` escapes only `$`, `"`, `\` and a newline; before anything else it
-  is kept. Outside quotes it escapes any character.
+- **Quoting.** Inside `"..."`, `\` escapes only `$`, `"`, `\` and a newline (and, since milestone
+  3, `(` and `)`); before anything else it is kept. Outside quotes it escapes any character.
 - **`&&` and `||`** have equal precedence and group from the left: `a && b || c` is `(a && b) || c`.
 - **`$status` of a pipeline** is the status of its last stage. A program killed by a signal leaves
   128 plus the signal's number.
@@ -70,7 +75,8 @@ $status                          # status of the last command or pipeline
   which is an error. `let` and `export` are syntax, not commands. The shell's own error messages go
   to its standard error, not to a command's `2>`.
 - **Reserved syntax** is refused rather than read some other way, until the milestone that gives it a
-  meaning: an unquoted `*`, `?` or `[`; `~` at the start of a word; `(`, `)`, `{` and `}`; `&`
+  meaning (milestone 3 gave one to the pattern characters, `~`, `(`, `)` and `$@`):
+  an unquoted `*`, `?` or `[`; `~` at the start of a word; `(`, `)`, `{` and `}`; `&`
   (until milestone 1); `|>`; `$@`; `<<`; `>&` other than `2>&1`; and `if`, `else`, `while`, `for`,
   `return` and `try` as a command name. Quoted, each is ordinary text.
 - **Standard input as a script** is read to its end before anything runs, so a program the script
@@ -148,6 +154,61 @@ $status                          # status of the last command or pipeline
   the next prompt, as in bash and zsh: removing it would need an editor that can take a line
   already on the screen.
 
+### Decisions made in milestone 3
+
+- **What is a pattern.** Only characters written unquoted in the source are wildcards: `*`, `?` and
+  a class `[...]` (`[!...]` or `[^...]` negated, `a-z` ranges, a `]` first in the class one of its
+  characters). Quoted text, a variable's value, `~` and a substitution's output are always literal,
+  so `$dir/*.c` globs only the `*.c` part and `"my dir"/*.txt` works. A `[` whose class is not
+  closed within its word is a syntax error rather than a literal `[`, so `[ -f x ]` has to be
+  written `test -f x` or `'[' -f x ']'`. A class cannot hold a `/`.
+- **Matching.** A pattern is matched one path component at a time over `sysl.fs` directory
+  listings. A name starting with `.` is matched only by a component that starts with `.` itself
+  (`.` and `..` never are). `**` as a whole component is any number of directories, not counting
+  ones whose names start with `.` and not following symbolic links; as the last component it is
+  everything beneath. Results are sorted by their bytes, with duplicates removed. A name that is
+  not UTF-8 cannot be an argument, so it is never matched. A directory that cannot be listed
+  contributes nothing.
+- **No match is an error** naming the pattern as written, with variables written in (`no match for
+  'my dir/*.none'`), status 1. A redirect's file name may be a pattern or a substitution, but must
+  come to exactly one file.
+- **`~`** alone or before `/`, unquoted at the start of a word, is `$HOME`; anywhere else it is a
+  `~`. An unset or empty `HOME` is an error when `~` is used. `~name` is a syntax error, because
+  sysl has no way to look up another user's home directory (FINDINGS.md). The prompt shows the
+  working directory with `~` exactly where typing that `~` gives the same path back.
+- **Command substitution** `(...)` holds a whole script (sequences, pipelines, `&&`, `||`, `&`,
+  newlines), may be nested, may be part of a word and may be inside double quotes, where `\(` and
+  `\)` are literal parentheses. It is always one argument, never split or globbed.
+- **One trailing newline is removed**, not all of them as in POSIX: `(printf 'a\n\n')` is `a` and a
+  newline. Output is passed on as exactly as it can be, and one newline is what a program adds to
+  end its last line; `$@(...)` keeps blank lines the same way. Output holding a NUL byte, or not
+  UTF-8, is an error, since neither can be an argument.
+- **How it runs.** In the shell's own process, with no fork: each pipeline it starts has the
+  standard output of its last stage on a pipe of its own, which the shell reads to its end before
+  waiting for the pipeline, so neither a large output nor a sequence of commands can fill a pipe
+  nobody reads. Standard error passes through. Builtins write into the captured output directly.
+  It behaves as a subshell would: the variables and working directory it changes are put back
+  when it ends, and `exit` ends only it. A command in it that cannot start is an error, as
+  anywhere; otherwise its last status becomes `$status` and a non-zero one stops nothing.
+  `let x = (cmd)` leaves that status.
+- **No job control inside a substitution.** Its programs run in the shell's own process group,
+  which holds the terminal; they inherit the shell's ignored `SIGTSTP`, so Ctrl-Z does not stop
+  them (as in bash), and Ctrl-C ends them and abandons the line with `interrupted` (status 130).
+- **Lists** are written `@[word ...]`. `[...]` is a pattern's class and `(...)` a command
+  substitution, so a list needed brackets of its own; `@` already marks lists in `$@xs`, and `@[`
+  at the start of a word was refused syntax until now, so nothing changed meaning. The words may
+  span lines and hold comments; each is expanded as an argument is, so a pattern or a spread in a
+  list adds its elements. Lists are flat: a list cannot hold a list. A list literal is only the
+  value of `let`; anywhere else it is a syntax error.
+- **A list variable** is made by `let` from a list literal, a pattern (`let files = *.c`) or a
+  spread (`let ys = $@xs`, `let lines = $@(cmd)`). `$xs` of a list is an error, not a joined
+  string: splitting is never implicit, and neither is joining. `$@xs` of a string is an error too.
+- **Spreading.** `$@xs` and `$@(cmd)` are unquoted words of their own, one argument per element or
+  per line (a last line with no newline counts), and may give none. A command whose words come to
+  nothing is an error.
+- **The environment holds only strings.** `export` of a list, or `let` of a list to an exported
+  name, is an error; `export X = @[...]` and `export X = $@xs` are syntax errors.
+
 ## Milestones
 
 0. **REPL.** Prompt and line editing (`sysl.term.edit`), the language above, `PATH` lookup, pipes,
@@ -159,7 +220,7 @@ $status                          # status of the last command or pipeline
    `jobs`, `fg`, `bg`, `wait`, and reporting of finished background jobs.
 2. **Control flow.** `if`/`else`, `while`, `for x in ...`, functions, `return`, blocks, and
    handling failures (`try`).
-3. **Expansion.** Globs, `~`, command substitution `(cmd)` (one argument, trailing newline
+3. **Expansion.** *(done)* Globs, `~`, command substitution `(cmd)` (one argument, trailing newline
    removed), lists and `$@xs`.
 4. **Editor.** Persistent history, history search, completion of commands and paths.
 5. **Value pipes.** `|>` and builtins that produce and consume structured values (`ls`, `where`,
@@ -192,8 +253,9 @@ bin/vsh.sysl       the executable: chooses interactive, file, -c or stdin
 com/vinctus/vsh/   the modules, com.vinctus.vsh.<name>:
   syntax/          lexer, parser and the tree they build
   shell/           the shell's state: variables, $status, jobs
-  expand/          words to arguments
-  exec/            pipelines, redirects, PATH lookup, &&, ||, starting jobs
+  glob/            patterns and the paths they match
+  exec/            words to arguments, command substitution, pipelines, redirects, PATH
+                   lookup, &&, ||, starting jobs
   jobs/            waiting for jobs, the job table, terminal modes; __posix__/jobs.c is the shim
   builtins/        cd, pwd, exit, unset, jobs, fg, bg, wait
   repl/            the prompt, the line editor, running a whole text
@@ -217,4 +279,4 @@ failing test ends only what it started, and every test checks that nothing it st
 
 `sysl run tests/run.sysl` builds `vsh` and runs the transcript tests; each runs in a fresh temporary
 directory that is also its `$HOME`, with `$VSH` naming the binary under test. `sysl test` runs the
-unit tests of the parser and of reading commands at the prompt.
+unit tests of the parser, of the pattern matcher and of reading commands at the prompt.

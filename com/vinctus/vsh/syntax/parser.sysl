@@ -11,6 +11,8 @@ struct Parser
     current: Token
     // Where the token before `current` ended, counted in characters.
     previous_end: usize
+    // Where the `(` is, for the script of a command substitution, which a `)` ends.
+    opened: Option[Position]
 
     advance(*self) -> Result[unit, SyntaxError]
         self.previous_end = self.lexer.index
@@ -33,7 +35,13 @@ struct Parser
 
         loop
             self.skip_newlines()?
-            if self.current.kind == End then break
+            if self.current.kind == End
+                if self.opened is Some(at) then
+                    return Err(error_at("a '(' opened here is never closed", at, true))
+                break
+            if self.current.kind == RightParen
+                if self.opened.is_some() then break
+                return Err(error_at("a ')' with no '(' before it", self.current.at))
 
             var chain = self.chain()?
 
@@ -53,6 +61,7 @@ struct Parser
                 Ampersand -> self.advance()?
                 Newline -> self.advance()?
                 End -> ()
+                RightParen -> ()
                 else return Err(self.unexpected("';', '&' or a newline"))
 
         Ok(Script(chains))
@@ -146,9 +155,20 @@ struct Parser
 
             if name == "let" || name == "export" then return assignment(name, words, redirects, at)
 
+        for word in words
+            if is_list(word) then return Err(error_at(list_only_in_let, word.at))
+        for redirect in redirects
+            if is_list(redirect.target) then
+                return Err(error_at(list_only_in_let, redirect.target.at))
         Ok(Simple(words, redirects, at))
     end command
 end Parser
+
+private val list_only_in_let =
+    "a list '@[...]' is only the value of 'let'; spread a list with '$@name'"
+private val unexported = "the environment holds only strings, so 'export' takes no list"
+
+private is_list(word: Word) -> bool = word.parts.len() == 1 && word.parts[0] is List(_, _)
 
 /** `let name = value` or `export NAME = value`, whose words are already read. */
 private assignment(keyword: string, words: Buf[Word], redirects: Buf[Redirect], at: Position) -> Result[Command, SyntaxError]
@@ -165,6 +185,14 @@ private assignment(keyword: string, words: Buf[Word], redirects: Buf[Redirect], 
     if !equals.bare || equals.literal().unwrap_or("") != "=" then return Err(error_at(form, equals.at))
 
     val kind = if keyword == "let" then AssignKind.Let else AssignKind.Export
+    val value = words[3]
+
+    if kind == AssignKind.Export && value.parts.len() == 1
+        value.parts[0] match
+            List(_, _) -> return Err(error_at(unexported, value.at))
+            Spread(_, _) -> return Err(error_at(unexported, value.at))
+            SpreadSubstitution(_, _) -> return Err(error_at(unexported, value.at))
+            else ()
 
     Ok(Assign(kind, name.literal().unwrap_or(""), words[3], at))
 end assignment
@@ -177,7 +205,23 @@ parse(text: string) -> Result[Script, SyntaxError]
         if character == '\u{0}' then return Err(error_at("the input holds a NUL character", Position(1, 1)))
 
     val first = scanner.next_token()?
-    var parser = Parser(scanner, first, 0)
+    var parser = Parser(scanner, first, 0, None)
 
     parser.script()
 end parse
+
+/** The script of a command substitution, read from where `outer` stands, just after the `(` at
+ * `opened`, to its `)`; `outer` is left after the `)`.
+ */
+private[syntax] nested_script(outer: *Lexer, opened: Position) -> Result[Script, SyntaxError]
+    var scanner = Lexer(outer.chars, outer.index, outer.line, outer.column)
+    val start = scanner.index
+    val first = scanner.next_token()?
+    var parser = Parser(scanner, first, start, Some(opened))
+    val script = parser.script()?
+
+    outer.index = parser.lexer.index
+    outer.line = parser.lexer.line
+    outer.column = parser.lexer.column
+    Ok(script)
+end nested_script

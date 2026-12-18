@@ -1,0 +1,6 @@
+vsh: -c:1:18: no-such-command: command not found
+vsh: -c:1:17: the output of a command substitution holds a NUL byte
+vsh: -c:1:17: the output of a command substitution is not UTF-8 at byte 0
+vsh: -c:1:17: a '(' opened here is never closed
+vsh: -c:1:18: a ')' with no '(' before it
+vsh: substitution_errors.vsh:11:18: no-such-command: command not found

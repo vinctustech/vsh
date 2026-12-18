@@ -10,24 +10,44 @@ struct Position
     line: int
     column: int
 
-/** One piece of a word: text taken as it is, or a variable to be looked up when the word runs. */
+/** One piece of a word, as written. */
 enum Part
+    // Text taken as it is: quoted, escaped or plain, and never a pattern.
     Literal(text: string)
+    // An unquoted `*`, `?` or `[...]`, which makes the word a pattern.
+    Wildcard(text: string)
     Variable(name: string, at: Position)
+    // A leading unquoted `~`: the home directory.
+    Home(at: Position)
+    // `(script)`: what the script writes to its standard output.
+    Substitution(script: Script, at: Position)
+    // `$@name`, a word of its own: one argument per element of the list.
+    Spread(name: string, at: Position)
+    // `$@(script)`, a word of its own: one argument per line of the output.
+    SpreadSubstitution(script: Script, at: Position)
+    // `@[words]`, a word of its own and only the value of `let`: a list.
+    List(items: Buf[Word], at: Position)
 
-/** A word, which always becomes exactly one argument. `bare` says that it was written with no quote,
- * escape or variable, which is what a keyword such as `let` or the `=` after a name must be.
+/** A word as written, which becomes one argument unless it is a pattern or a spread. `bare` says
+ * that it was written as plain text, with no quote, escape, variable or expansion, which is what a
+ * keyword such as `let` or the `=` after a name must be.
  */
 struct Word
     parts: Buf[Part]
     bare: bool
     at: Position
 
-    /** The word's text where it holds no variable, as every bare word does. */
+    /** The word's text where it is only literal text, as every bare word is. */
     literal(self) -> Option[string]
         if self.parts.is_empty() then return Some("")
         if self.parts.len() == 1 && self.parts[0] is Literal(text) then return Some(text)
         None
+
+    /** Whether the word is a pattern: it holds an unquoted wildcard. */
+    is_pattern(self) -> bool
+        for part in self.parts
+            if part is Wildcard(_) then return true
+        false
 end Word
 
 enum RedirectKind

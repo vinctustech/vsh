@@ -5,7 +5,9 @@ import sysl.buf.{Buf, buf}
 import sysl.text.str_builder
 
 // The parser's answers, rendered as text: each word in brackets with its variables as `${name}`,
-// stages joined by ` | `, links by their operator and chains by `; `.
+// its wildcards and `~` in angle brackets, a substitution as its script in parentheses, a spread as
+// `$@{name}` or `$@(script)` and a list as `@[words]`; stages joined by ` | `, links by their
+// operator and chains by `; `.
 
 private render_word(w: Word) -> string
     var out = str_builder()
@@ -14,7 +16,17 @@ private render_word(w: Word) -> string
     for part in w.parts
         part match
             Literal(text) -> out.push(text)
+            Wildcard(text) -> out.push(s"<${text}>")
             Variable(name, _) -> out.push(s"$${${name}}")
+            Home(_) -> out.push("<~>")
+            Substitution(script, _) -> out.push(s"(${render_script(script)})")
+            Spread(name, _) -> out.push(s"$$@{${name}}")
+            SpreadSubstitution(script, _) -> out.push(s"$$@(${render_script(script)})")
+            List(items, _) ->
+                var pieces: Buf[string] = buf()
+
+                for item in items do pieces.push(render_word(item))
+                out.push(s"@[${pieces.join(" ")}]")
     out.push("]")
     out.finish()
 
@@ -42,20 +54,22 @@ private render_pipeline(p: Pipeline) -> string
     for c in p.stages do pieces.push(render_command(c))
     pieces.join(" | ")
 
+private render_script(script: Script) -> string
+    var chains: Buf[string] = buf()
+
+    for chain in script.chains
+        var out = render_pipeline(chain.first)
+
+        for link in chain.rest
+            val operator = if link.connector == Connector.And then " && " else " || "
+
+            out = out + operator + render_pipeline(link.pipeline)
+        chains.push(if chain.background then s"${out} &" else out)
+    chains.join("; ")
+
 private rendered(text: string) -> string
     parse(text) match
-        Ok(script) ->
-            var chains: Buf[string] = buf()
-
-            for chain in script.chains
-                var out = render_pipeline(chain.first)
-
-                for link in chain.rest
-                    val operator = if link.connector == Connector.And then " && " else " || "
-
-                    out = out + operator + render_pipeline(link.pipeline)
-                chains.push(if chain.background then s"${out} &" else out)
-            chains.join("; ")
+        Ok(script) -> render_script(script)
         Err(e) -> s"error ${e.at.line}:${e.at.column}: ${e.message}${if e.incomplete then " (incomplete)" else ""}"
 
 @test
@@ -144,11 +158,9 @@ a_misplaced_operator_is_an_error()
 
 @test
 later_syntax_is_refused()
-    assert_eq(rendered("echo *.txt"), "error 1:6: an unquoted '*' is a pattern, which vsh does not expand yet; quote it to pass it as it is")
-    assert_eq(rendered("echo a?"), "error 1:7: an unquoted '?' is a pattern, which vsh does not expand yet; quote it to pass it as it is")
-    assert_eq(rendered("echo ~/x"), "error 1:6: '~' at the start of a word is reserved for the home directory, which vsh does not expand yet; quote it or use $HOME")
-    assert_eq(rendered("echo (pwd)"), "error 1:6: '(' is reserved for command substitution, which vsh does not have yet; quote it to pass it as it is")
-    assert_eq(rendered("echo $@xs"), "error 1:6: '$@' (spreading a list) is not supported yet")
+    assert_eq(rendered("echo {a}"),
+              "error 1:6: '{' is reserved for blocks, which vsh does not have yet; quote it to " +
+              "pass it as it is")
     assert_eq(rendered("ls |> where"), "error 1:4: '|>' (a value pipe) is not supported yet")
     assert_eq(rendered("sleep 1 &> f"), "error 1:9: '&>' is not supported; write '> file 2>&1'")
     assert_eq(rendered("if true"), "error 1:1: 'if' is reserved for control flow, which vsh does not have yet; quote it to run a program of that name")
@@ -181,7 +193,81 @@ a_pipeline_keeps_the_text_it_was_written_as()
 
 @test
 quoted_specials_are_text()
-    assert_eq(rendered("echo '*' \"?\" \\[ '~' '(' \\{"), "[echo] [*] [?] [[] [~] [(] [{]")
+    assert_eq(rendered("echo '*' \"?\" \\[ '~' '(' \\{ \\$@x '@['"),
+              "[echo] [*] [?] [[] [~] [(] [{] [$@x] [@[]")
+
+@test
+unquoted_wildcards_make_a_pattern()
+    assert_eq(rendered("echo *.c a?b [a-z]x \"q*\"* $d/*"),
+              "[echo] [<*>.c] [a<?>b] [<[a-z]>x] [q*<*>] [${d}/<*>]")
+    assert_eq(rendered("echo [!a] [^a] []a] [\\]] x]"),
+              "[echo] [<[!a]>] [<[^a]>] [<[]a]>] [<[\\]]>] [x]]")
+
+@test
+an_unclosed_class_is_an_error()
+    val unclosed = "a '[' opened here is never closed in its word; quote it to pass it as it is"
+
+    assert_eq(rendered("[ -f x ]"), s"error 1:1: ${unclosed}")
+    assert_eq(rendered("echo a[b"), s"error 1:7: ${unclosed}")
+    assert_eq(rendered("echo [a/b]"), s"error 1:6: ${unclosed}")
+    assert_eq(rendered("echo ['a']"), s"error 1:6: ${unclosed}")
+
+@test
+a_leading_tilde_is_the_home_directory()
+    val other = "'~name' (another user's home directory) is not supported, since sysl cannot " +
+                "look one up; write the path"
+
+    assert_eq(rendered("echo ~ ~/x a~b '~' x/~"), "[echo] [<~>] [<~>/x] [a~b] [~] [x/~]")
+    assert_eq(rendered("cd ~;ls ~|wc"), "[cd] [<~>]; [ls] [<~>] | [wc]")
+    assert_eq(rendered("echo ~root"), s"error 1:6: ${other}")
+    assert_eq(rendered("echo ~\"\""), s"error 1:6: ${other}")
+
+@test
+a_substitution_is_a_script_in_parentheses()
+    assert_eq(rendered("echo (ls -l | wc -l) \"a(pwd)b\" x-(date).log"),
+              "[echo] [([ls] [-l] | [wc] [-l])] [a([pwd])b] [x-([date]).log]")
+    assert_eq(rendered("echo (echo (pwd))"), "[echo] [([echo] [([pwd])])]")
+    assert_eq(rendered("echo (a && b; c &\n d)"), "[echo] [([a] && [b]; [c] &; [d])]")
+    assert_eq(rendered("echo () (\"a)\")"), "[echo] [()] [([a)])]")
+    assert_eq(rendered("echo \"\\(x\\)\" \")\""), "[echo] [(x)] [)]")
+    assert_eq(rendered("let x = (pwd)"), "let x=[([pwd])]")
+
+@test
+a_misplaced_parenthesis_is_an_error()
+    assert_eq(rendered("echo (a"), "error 1:6: a '(' opened here is never closed (incomplete)")
+    assert_eq(rendered("echo \"(a\nb"), "error 1:7: a '(' opened here is never closed (incomplete)")
+    assert_eq(rendered("echo a)"), "error 1:7: a ')' with no '(' before it")
+    assert_eq(rendered("echo (a |)"), "error 1:10: expected a command, found ')'")
+
+@test
+a_spread_is_a_word_of_its_own()
+    val alone = "'$@' spreads a list into arguments, so it is an unquoted word of its own"
+
+    assert_eq(rendered("echo $@xs $@(ls -a)"), "[echo] [$@{xs}] [$@([ls] [-a])]")
+    assert_eq(rendered("echo a$@xs"), s"error 1:7: ${alone}")
+    assert_eq(rendered("echo $@xs.c"), s"error 1:6: ${alone}")
+    assert_eq(rendered("echo \"$@xs\""), s"error 1:7: ${alone}")
+    assert_eq(rendered("echo $@ x"), "error 1:6: '$@' must be followed by a list's name or '('")
+
+@test
+a_list_is_the_value_of_let()
+    val only = "a list '@[...]' is only the value of 'let'; spread a list with '$@name'"
+    val unexported = "the environment holds only strings, so 'export' takes no list"
+
+    assert_eq(rendered("let xs = @[a 'b c' *.c $@ys (pwd)]"),
+              "let xs=[@[[a] [b c] [<*>.c] [$@{ys}] [([pwd])]]]")
+    assert_eq(rendered("let xs = @[]"), "let xs=[@[]]")
+    assert_eq(rendered("let xs = @[\n  a # one\n  b\n]"), "let xs=[@[[a] [b]]]")
+    assert_eq(rendered("let xs = @[[ab]]"), "let xs=[@[[<[ab]>]]]")
+    assert_eq(rendered("echo @[a]"), s"error 1:6: ${only}")
+    assert_eq(rendered("echo > @[a]"), s"error 1:8: ${only}")
+    assert_eq(rendered("let xs = @[a @[b]]"), "error 1:14: a list cannot hold a list")
+    assert_eq(rendered("let xs = @[a"),
+              "error 1:10: a list opened here is never closed (incomplete)")
+    assert_eq(rendered("let xs = @[a]b"), "error 1:10: a list is a word of its own")
+    assert_eq(rendered("let xs = @[a | b]"), "error 1:14: a list holds words, not '|'")
+    assert_eq(rendered("export X = @[a]"), s"error 1:12: ${unexported}")
+    assert_eq(rendered("export X = $@xs"), s"error 1:12: ${unexported}")
 
 @test
 a_lone_dollar_is_an_error()

@@ -8,7 +8,7 @@ import sysl.text.parse_int
 import sysl.time.{millis, sleep}
 import com.vinctus.vsh.jobs.{any_stopped, arrived, describe_job, find_job, poll,
                                        restore_terminal, resume, run_foreground, touch}
-import com.vinctus.vsh.shell.{Done, Exit, Failure, Flow, Next, Shell, Suspended}
+import com.vinctus.vsh.shell.{Done, Exit, Failure, Flow, Next, Shell, Suspended, Text}
 import com.vinctus.vsh.syntax.Position
 
 // The commands the shell runs itself, because they change the shell: `cd`, `pwd`, `exit`, `unset`,
@@ -43,7 +43,7 @@ private cd(shell: *Shell, args: Buf[string], at: Position) -> Result[Flow, Failu
     if args.len() > 2 then return Err(Failure("cd takes at most one directory", 2, at))
 
     val dir = if args.len() == 2 then args[1] else
-        shell.lookup("HOME") match
+        shell.home() match
             Some(home) -> home
             None -> return Err(Failure("cd: HOME is not set", 1, at))
 
@@ -52,7 +52,7 @@ private cd(shell: *Shell, args: Buf[string], at: Position) -> Result[Flow, Failu
         Err(error) -> return Err(Failure(s"cd: ${dir}: ${error.message()}", 1, at))
 
     current_dir() match
-        Ok(now) -> shell.assign("PWD", now, true)
+        Ok(now) -> shell.assign("PWD", Text(now), true)
         Err(_) -> ()
     Ok(Next)
 end cd

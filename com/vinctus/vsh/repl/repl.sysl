@@ -65,15 +65,15 @@ run_text(shell: *Shell, text: string) -> int
             failure.status
 end run_text
 
-/** The prompt: the working directory, with the home directory shown as `~`, and the last status
- * where it is not zero.
+/** The prompt: the working directory, with the home directory shown as the `~` that stands for it,
+ * and the last status where it is not zero.
  */
 prompt(shell: *Shell) -> string
     var dir = current_dir().unwrap_or("?")
 
-    shell.lookup("HOME") match
+    shell.home() match
         Some(home) ->
-            if home != "" && home != "/" && (dir == home || dir.starts_with(s"${home}/")) then
+            if home != "/" && (dir == home || dir.starts_with(s"${home}/")) then
                 dir = s"~${dir[home.len..]}"
         None -> ()
 

@@ -2,13 +2,13 @@ module com.vinctus.vsh.exec
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{File, IoError, append, create, executable, is_file, metadata, open, open_options, open_with}
+import sysl.io.{bytes_writer, read_all}
 import sysl.process.{Group, Spawned, Stdio, pipe, process_group, set_foreground_group, spawn}
 import sysl.signal.{INT, QUIT, send}
 import sysl.text.split
 import com.vinctus.vsh.builtins.{is_builtin, run_builtin}
-import com.vinctus.vsh.expand.{expand, expand_all}
 import com.vinctus.vsh.jobs.{arrived, run_foreground, touch}
-import com.vinctus.vsh.shell.{Exit, Failure, Flow, Job, Member, Next, Running, Shell}
+import com.vinctus.vsh.shell.{Exit, Failure, Flow, Items, Job, Member, Next, Running, Shell}
 import com.vinctus.vsh.syntax.{And, Assign, AssignKind, Chain, Or, Pipeline, Position,
                                          Redirect, RedirectKind, Script, Simple, Word}
 
@@ -84,7 +84,7 @@ apply_redirects(shell: *Shell, redirects: Buf[Redirect], streams: *Streams) -> R
                     Into(file)
             continue
 
-        val path = expand(shell, redirect.target)?
+        val path = expand_one(shell, redirect.target)?
         val file = opened_for(redirect.kind, path, redirect.at)?
 
         streams.opened.push(file)
@@ -145,13 +145,19 @@ private struct Prepared
     redirects: Buf[Redirect]
     at: Position
 
+/** `let` or `export`. `$status` is 0, or what the last command substitution in the value left. */
 private assign(shell: *Shell, kind: AssignKind, name: string, value: Word, at: Position) -> Result[Flow, Failure]
     if name == "status" then return Err(Failure("'status' is set by the shell and cannot be assigned", 2, at))
 
-    val text = expand(shell, value)?
-
-    shell.assign(name, text, kind == AssignKind.Export)
     shell.status = 0
+
+    val assigned = value_of(shell, value)?
+    val export = kind == AssignKind.Export
+
+    if assigned is Items(_) && (export || shell.is_exported(name)) then
+        return Err(Failure(s"'${name}' would be an exported list, and the environment holds only " +
+                           "strings", 1, at))
+    shell.assign(name, assigned, export)
     Ok(Next)
 
 /** A builtin, with its redirects applied: what it prints goes where its standard output does. */
@@ -170,7 +176,14 @@ private builtin(shell: *Shell, args: Buf[string], redirects: Buf[Redirect],
             var file = opened
 
             run_builtin(shell, args, &file, at)
-        Inherit -> run_builtin(shell, args, stdout(), at)
+        Inherit -> shell.capture match
+            Some(captured) ->
+                var sink = bytes_writer()
+                val ran = run_builtin(shell, args, &sink, at)
+
+                captured.extend(sink.view())
+                ran
+            None -> run_builtin(shell, args, stdout(), at)
 
     streams.close_opened()
     // What it printed goes out before anything a program started earlier or later writes.
@@ -206,6 +219,8 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
             Simple(words, redirects, at) ->
                 val args = expand_all(shell, words)?
 
+                if args.is_empty() then
+                    return Err(Failure("the command's words expand to nothing", 1, at))
                 if is_builtin(args[0])
                     if background then return Err(Failure(
                         s"${args[0]}: a builtin cannot run in the background", 2, at))
@@ -216,19 +231,33 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
     val env = shell.environment()
     var children: Buf[&Spawned] = buf()
     var previous: Target = Inherit
+    // In a command substitution the last stage writes into a pipe the shell reads.
+    var capture_read: Target = Inherit
+    var capture_write: Target = Inherit
+
+    if shell.capture.is_some()
+        pipe() match
+            Ok((read_end, write_end)) ->
+                capture_read = Into(read_end)
+                capture_write = Into(write_end)
+            Err(error) ->
+                return Err(Failure(s"cannot make a pipe: ${error.message()}", 1, prepared[0].at))
 
     for index in 0..<prepared.len()
         val stage = prepared[index]
-        var streams = Streams(previous, Inherit, Inherit, buf())
+        val last = index + 1 == prepared.len()
+        var streams = Streams(previous, if last then capture_write else Inherit, Inherit, buf())
         var next: Target = Inherit
 
-        if index + 1 < prepared.len()
+        if !last
             pipe() match
                 Ok((read_end, write_end)) ->
                     streams.output = Into(write_end)
                     next = Into(read_end)
                 Err(error) ->
                     close_target(previous)
+                    close_target(capture_read)
+                    close_target(capture_write)
                     abandon(shell, children)
                     return Err(Failure(s"cannot make a pipe: ${error.message()}", 1, stage.at))
 
@@ -243,6 +272,8 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
                 close_target(pipe_in)
                 close_target(pipe_out)
                 close_target(next)
+                close_target(capture_read)
+                if !last then close_target(capture_write)
                 abandon(shell, children)
                 return Err(error)
 
@@ -265,6 +296,8 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
             Ok(child) -> children.push(child)
             Err(error) ->
                 close_target(next)
+                close_target(capture_read)
+                if !last then close_target(capture_write)
                 abandon(shell, children)
                 return Err(spawn_failure(stage.program, error, stage.at))
 
@@ -282,6 +315,19 @@ run_pipeline(shell: *Shell, pipeline: Pipeline, background: bool) -> Result[Flow
     shell.jobs.push(Job(0, pgid, members, pipeline.text, 0, false, None))
 
     val index = shell.jobs.len() - 1
+
+    // Read to its end before the job is waited for, so a stage never waits on a full pipe. Every
+    // write end is a stage's by now, so the end comes when the last of them exits.
+    shell.capture match
+        Some(captured) ->
+            capture_read match
+                Into(opened) ->
+                    var reader = opened
+
+                    captured.extend(read_all(&reader).view())
+                    _ = reader.close()
+                Inherit -> ()
+        None -> ()
 
     // A key typed after the line was entered and before the job had the terminal reached the shell,
     // and is the job's.

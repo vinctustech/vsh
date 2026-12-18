@@ -1,0 +1,30 @@
+# Expansion at a terminal: the prompt shows the home directory as the `~` that stands for it, and a
+# command substitution runs without job control, so Ctrl-C ends it and abandons the line while
+# Ctrl-Z leaves it running.
+source [file join [file dirname [info script]] common.tcl]
+
+type "mkdir 'a dir'"
+prompt 0
+type "cd ~/'a dir'"
+output {^~/a dir> $} "prompt under the home directory"
+type "cd ~"
+prompt 0
+
+starts "sleep 37.41"
+type "printf 'not run %s\\n' (sleep 37.41)"
+after 300
+send "\x03"
+output {interrupted\r\n} "report of the interrupted substitution"
+prompt 130
+none_left
+
+starts "sleep 1.3741"
+type "printf '<%s>\\n' (sleep 1.3741; printf done)"
+after 300
+send "\x1a"
+output {^(\^Z)?<done>\r\n} "output of the substitution after Ctrl-Z"
+prompt 0
+
+type "exit"
+ended
+none_left

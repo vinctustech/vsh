@@ -50,6 +50,13 @@ ctrl_c_abandons_the_line()
 
 @test
 a_syntax_error_is_reported_and_reading_goes_on()
-    val (got, _) = commands_of("echo *\rls\r")
+    val (got, _) = commands_of("echo a)\rls\r")
 
-    assert_eq(got.join(","), "1:6: an unquoted '*' is a pattern, which vsh does not expand yet; quote it to pass it as it is,1 chains")
+    assert_eq(got.join(","), "1:7: a ')' with no '(' before it,1 chains")
+
+@test
+an_unfinished_substitution_or_list_is_continued()
+    val (got, echo) = commands_of("echo (ls |\rwc)\rlet xs = @[a\rb]\r")
+
+    assert_eq(got.join(","), "1 chains,1 chains")
+    assert_eq(echo, "$ echo (ls |\r\n> wc)\r\n$ let xs = @[a\r\n> b]\r\n$ ")

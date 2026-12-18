@@ -1,0 +1,14 @@
+<<dir>>
+<<dir>/x>
+<a~b>
+<x/~>
+<~>
+<~/x>
+<~>
+<<dir>/sub/file>
+<<dir>/sub>
+<dir>/sub
+<dir>
+<dir>/sub/*
+status 1
+status 2

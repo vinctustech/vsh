@@ -1,9 +1,12 @@
-# vsh — findings against sysl 0.20.1
+# vsh — findings against sysl 0.20.1, rechecked against 0.21.0
 
 Library gaps found while writing vsh, each with the shortest input that shows it and the workaround
-vsh uses. No compiler bug was found.
+vsh uses. No compiler bug was found. Every finding below was checked again against sysl 0.21.0 at
+milestone 3, and every one is still present there, so every workaround stays.
 
 ## `sysl.term.edit` over `stdout()` shows nothing until Enter
+
+Still present in 0.21.0: `Stdout.write` is still `putbytes`, a bare `fwrite`.
 
 `editor(&input, stdout())` at a terminal in raw mode shows neither the prompt printed before
 `getline` nor the keystrokes it echoes until the line ends. `getline` writes a zero-length slice to
@@ -32,6 +35,8 @@ every write.
 
 ## No way to give a child the program's own standard output as its standard error
 
+Still present in 0.21.0: `Stdio` has the same five cases, and `adopted` is still `private[sysl]`.
+
 `2>&1` with standard output not redirected sends the child's standard error to where the shell's
 standard output goes. `sysl.process.Stdio` names each stream's own `Inherit` only, and there is no
 public way to get a `File` for descriptor 1 (`sysl.fs.adopted` is `private[sysl]`, and would close the
@@ -44,6 +49,8 @@ is a path of the platform's, which vsh otherwise avoids; a `Stdio.ToStdout` (and
 
 ## `spawn` cannot set `argv[0]` apart from the program
 
+Still present in 0.21.0: `spawn` has no such parameter.
+
 `spawn(program, args, ...)` uses `program` both as the file to run and as `argv[0]`. vsh looks
 programs up on `$PATH` itself, to tell "not found" (127) from "not executable" (126), and so passes
 the full path: a child started as `ls` sees `/bin/ls` as its `argv[0]`. Passing the bare name instead
@@ -52,6 +59,8 @@ would have `spawn` search `PATH` a second time, possibly differently.
 Workaround: none; children see the resolved path. A separate `arg0` parameter would fix it.
 
 ## `sysl.process` cannot report a stopped child (milestone 1)
+
+Still present in 0.21.0: `Status` has the same three cases, and the reproduction prints `Ok(None)`.
 
 `Status` is `Exited`, `Signalled` or `TimedOut`, and the wait and poll hooks reap with `wait4`
 without `WUNTRACED`, so a stopped child is indistinguishable from a running one: `try_wait` answers
@@ -85,6 +94,8 @@ without POSIX the shim is absent and its hooks (`vsh_wait`, `vsh_terminal_save`,
 
 ## `sysl.tty` cannot save and restore a terminal's whole mode (milestone 1)
 
+Still present in 0.21.0: `sysl.tty` has `mode` and `set_mode` and nothing that saves more.
+
 `sysl.tty.Mode` holds seven settings (echo, canonical, signals, output processing, CRLF, `VMIN`,
 `VTIME`). A shell has to save the whole mode a stopped `vi` or `less` left and put back its own
 before the prompt; `set_mode` changes only the seven, so whatever else the program changed (`ICRNL`,
@@ -110,6 +121,8 @@ refuses a platform whose `termios` is larger). vsh enters raw mode for its line 
 
 ## `sysl.term.edit` takes input beyond the line it returns (milestone 1)
 
+Still present in 0.21.0: the reproduction prints `0`.
+
 The editor reads its source 64 bytes at a time and keeps what follows the end of the line for the
 next `getline`. At a terminal, text typed ahead for the program the line starts (or a Ctrl-C typed
 just after Enter, which arrives as a byte in raw mode) is taken by the shell instead of being left
@@ -131,3 +144,22 @@ main()
 Workaround: `com/vinctus/vsh/repl/repl.sysl` hands the editor a `Reader` of its own
 (`Keys`) that reads standard input one byte per call. An editor that stops reading at the end of a
 line, or a way to take back what it has buffered, would remove it.
+
+## No way to find another user's home directory (milestone 3)
+
+`~name` is another user's home directory in every shell. `sysl.process` answers a user's id from
+its name (`user_id`, over `getpwnam_r`) and a name from an id (`user_name`), but nothing answers the
+entry's home directory (`pw_dir`), and `sysl.fs.home_dir` reads only `$HOME`.
+
+```sysl
+import sysl.process.{user_id, user_name}
+
+main()
+    val id = user_id("root").unwrap()
+
+    println(user_name(id))     // Ok(root); there is no `user_home(id)` to ask for /var/root
+```
+
+Workaround: none. vsh refuses `~name` as a syntax error that says why, and expands only `~` and
+`~/...`, from `$HOME`. A `user_home(id) -> Result[string, IoError]` beside `user_name` would let
+vsh expand `~name`.

@@ -1,0 +1,186 @@
+module com.vinctus.vsh.exec
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{current_dir, set_current_dir}
+import sysl.signal.INT
+import sysl.text.{from_utf8, str_builder}
+import com.vinctus.vsh.glob.{escape, glob}
+import com.vinctus.vsh.jobs.arrived
+import com.vinctus.vsh.shell.{Exit, Failure, Items, Shell, Text, Value}
+import com.vinctus.vsh.syntax.{Home, List, Literal, Position, Script, Spread, SpreadSubstitution,
+                               Substitution, Variable, Wildcard, Word}
+
+// Words to arguments. A word is one argument, except that a pattern is one per path it matches and
+// a spread one per element. Nothing is ever split: a variable's value and a substitution's output
+// are written in whole, and never read as a pattern.
+
+private variable_text(shell: *Shell, name: string, at: Position) -> Result[string, Failure]
+    shell.value(name) match
+        Some(Text(text)) -> Ok(text)
+        Some(Items(_)) -> Err(Failure(s"'${name}' is a list; spread it with $$@${name}", 1, at))
+        None -> Err(Failure(s"undefined variable '${name}'", 1, at))
+
+private home(shell: *Shell, at: Position) -> Result[string, Failure]
+    shell.home() match
+        Some(dir) -> Ok(dir)
+        None -> Err(Failure("'~' is the home directory, and HOME is not set to one", 1, at))
+
+/** Runs `script` as a command substitution and answers what it wrote to standard output.
+ *
+ * It runs in the shell's own process, as a subshell would elsewhere: the variables and working
+ * directory it changes are put back when it ends, and `exit` ends only it. It has no job control,
+ * so its programs share the shell's process group and terminal, and Ctrl-C ends them and abandons
+ * the line. `$status` is left as its last command left it.
+ */
+substitute(shell: *Shell, script: Script, at: Position) -> Result[string, Failure]
+    val outer_capture = shell.capture
+    val outer_control = shell.job_control
+    val variables = shell.variables.copy()
+    val dir = current_dir()
+    val captured: Buf[u8] = buf()
+
+    shell.capture = Some(captured)
+    shell.job_control = false
+
+    val result = run_script(shell, script)
+
+    shell.capture = outer_capture
+    shell.job_control = outer_control
+    shell.variables = variables
+    dir match
+        Ok(path) -> _ = set_current_dir(path)
+        Err(_) -> ()
+
+    result match
+        Ok(Exit(code)) -> shell.status = code
+        Ok(_) -> ()
+        Err(failure) -> return Err(failure)
+    if outer_control && arrived(shell.interrupts) then
+        return Err(Failure("interrupted", 128 + INT, at))
+
+    for byte in captured.view()
+        if byte == 0 then
+            return Err(Failure("the output of a command substitution holds a NUL byte", 1, at))
+    from_utf8(captured.view()) match
+        Ok(text) -> Ok(text)
+        Err(error) -> Err(Failure(
+            s"the output of a command substitution is not UTF-8 at byte ${error.offset}", 1, at))
+end substitute
+
+/** `(script)` as one argument: its output less one trailing newline. */
+private substituted(shell: *Shell, script: Script, at: Position) -> Result[string, Failure]
+    val text = substitute(shell, script, at)?
+
+    Ok(if text.ends_with("\n") then text[0..<text.len - 1] else text)
+
+/** `$@(script)` as arguments: one per line of its output, a last line ended or not. */
+private lines_of(text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if text == "" then return out
+    for line in text.split("\n") do out.push(line)
+    if text.ends_with("\n") then _ = out.pop()
+    out
+
+private misplaced(word: Word) -> Failure =
+    Failure("a list or a spread is a word of its own", 2, word.at)
+
+/** The text of a word that is neither a pattern nor a spread. */
+private text_of(shell: *Shell, word: Word) -> Result[string, Failure]
+    var out = str_builder()
+
+    for part in word.parts
+        part match
+            Literal(text) -> out.push(text)
+            Wildcard(text) -> out.push(text)
+            Variable(name, at) -> out.push(variable_text(shell, name, at)?)
+            Home(at) -> out.push(home(shell, at)?)
+            Substitution(script, at) -> out.push(substituted(shell, script, at)?)
+            else return Err(misplaced(word))
+    Ok(out.finish())
+end text_of
+
+/** A pattern word as the pattern it stands for, in which only its wildcards are not escaped, and
+ * as the text a message shows it as.
+ */
+private pattern_of(shell: *Shell, word: Word) -> Result[(string, string), Failure]
+    var pattern = str_builder()
+    var shown = str_builder()
+
+    for part in word.parts
+        part match
+            Wildcard(text) ->
+                pattern.push(text)
+                shown.push(text)
+                continue
+            else ()
+
+        val text = part match
+            Literal(text) -> text
+            Variable(name, at) -> variable_text(shell, name, at)?
+            Home(at) -> home(shell, at)?
+            Substitution(script, at) -> substituted(shell, script, at)?
+            else return Err(misplaced(word))
+
+        pattern.push(escape(text))
+        shown.push(text)
+    Ok((pattern.finish(), shown.finish()))
+end pattern_of
+
+private spread(shell: *Shell, name: string, at: Position) -> Result[Buf[string], Failure]
+    shell.value(name) match
+        Some(Items(items)) -> Ok(items.copy())
+        Some(Text(_)) -> Err(Failure(s"'${name}' is a string, not a list; write $$${name}", 1, at))
+        None -> Err(Failure(s"undefined variable '${name}'", 1, at))
+
+/** The arguments `word` becomes: one, or for a pattern every path it matches, sorted, and for a
+ * spread every element, which may be none. A pattern that matches nothing is an error.
+ */
+expand(shell: *Shell, word: Word) -> Result[Buf[string], Failure]
+    if word.parts.len() == 1
+        word.parts[0] match
+            Spread(name, at) -> return spread(shell, name, at)
+            SpreadSubstitution(script, at) -> return Ok(lines_of(substitute(shell, script, at)?))
+            List(_, at) -> return Err(Failure("a list '@[...]' is only the value of 'let'", 2, at))
+            else ()
+
+    var out: Buf[string] = buf()
+
+    if word.is_pattern()
+        val (pattern, shown) = pattern_of(shell, word)?
+
+        out = glob(pattern)
+        if out.is_empty() then return Err(Failure(s"no match for '${shown}'", 1, word.at))
+        return Ok(out)
+
+    out.push(text_of(shell, word)?)
+    Ok(out)
+end expand
+
+/** Every word of `words`, expanded in order; the first failure stops it. */
+expand_all(shell: *Shell, words: Buf[Word]) -> Result[Buf[string], Failure]
+    var out: Buf[string] = buf()
+
+    for word in words do out.extend(expand(shell, word)?.view())
+    Ok(out)
+
+/** The one argument a redirect's file name must become. */
+expand_one(shell: *Shell, word: Word) -> Result[string, Failure]
+    val found = expand(shell, word)?
+
+    if found.len() != 1 then
+        return Err(Failure(s"a redirect takes one file, and this word gives ${found.len()}", 1,
+                           word.at))
+    Ok(found[0])
+
+/** What `let` or `export` assigns: a list for a list, a spread or a pattern, and else a string. */
+value_of(shell: *Shell, word: Word) -> Result[Value, Failure]
+    if word.parts.len() == 1
+        word.parts[0] match
+            List(items, _) -> return Ok(Items(expand_all(shell, items)?))
+            Spread(_, _) -> return Ok(Items(expand(shell, word)?))
+            SpreadSubstitution(_, _) -> return Ok(Items(expand(shell, word)?))
+            else ()
+    if word.is_pattern() then return Ok(Items(expand(shell, word)?))
+    Ok(Text(text_of(shell, word)?))
+end value_of

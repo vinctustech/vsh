@@ -1,0 +1,38 @@
+<Z.c>
+<a.c>
+<b.c>
+<q?.c>
+<x*y.c>
+<a.h>
+<a.c>
+<b.c>
+<Z.c>
+<a.c>
+<a.h>
+<b.c>
+<.hidden.c>
+<x*y.c>
+<q?.c>
+<x*y.c>
+<*>
+<*>
+<*.c>
+<my dir/one.txt>
+<my dir/two.txt>
+<my dir/one.txt>
+<my dir/two.txt>
+<odd[1]/in>
+<my dir/>
+<odd[1]/>
+<my dir/sub/three.txt>
+<my dir/one.txt>
+<my dir/sub/three.txt>
+<my dir/two.txt>
+<my dir/one.txt>
+<my dir/sub>
+<my dir/sub/three.txt>
+<my dir/two.txt>
+ran bin/tool.sh
+into
+status 1
+status 1
